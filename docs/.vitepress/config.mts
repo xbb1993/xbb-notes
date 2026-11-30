@@ -91,7 +91,9 @@ const influxdbSidebar = [
   // 每完成一篇笔记，在这里用 group('influxdb', '模块名', ['slug', ...]) 追加一组
   group('influxdb', '模块一 · 全景与快速入门', ['t01-overview']),
   group('influxdb', '模块二 · 数据模型', ['t02-data-model', 't03-series', 't04-rp-shard', 't05-line-protocol', 't06-schema-design']),
-  group('influxdb', '模块三 · 存储引擎 TSM', ['t08-wal-cache', 't09-tsm-file']),
+  group('influxdb', '模块三 · 存储引擎 TSM', ['t08-wal-cache', 't09-tsm-file', 't11-compaction', 't12-delete-update']),
+  group('influxdb', '模块四 · 索引与基数', ['t14-inverted-index', 't15-inmem-index', 't16-tsi', 't17-high-cardinality', 't18-index-ops']),
+  group('influxdb', '模块五 · InfluxQL 查询与执行', ['t19-influxql-basics', 't20-group-by-time', 't21-functions', 't22-subquery-into-schema', 't24-query-execution', 't25-query-protection', 't26-flux-in-1x']),
 ]
 
 export default defineConfig({

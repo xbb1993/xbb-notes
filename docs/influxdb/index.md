@@ -41,32 +41,32 @@
 | 8 | [写入路径：WAL 与 Cache](./t08-wal-cache) | ★ | 通用原理 | ✅ |
 | 9 | [TSM 文件结构与读取](./t09-tsm-file) | ★ | 通用原理 | ✅ |
 | 10 | 压缩编码：时间戳、浮点、整数、布尔、字符串 | ☆ | 通用原理 | ⬜ |
-| 11 | Snapshot 与 Compaction | ★ | 通用原理 | ⬜ |
-| 12 | 删除与更新：tombstone、覆盖写与代价 | ★ | 兼顾 | ⬜ |
+| 11 | [Snapshot 与 Compaction](./t11-compaction) | ★ | 通用原理 | ✅ |
+| 12 | [删除与更新：tombstone、覆盖写与代价](./t12-delete-update) | ★ | 兼顾 | ✅ |
 | 13 | 文件系统布局与 shard 生命周期 | ☆ | 兼顾 | ⬜ |
 
 ### 模块四 · 索引与基数
 
 | # | 专题 | 级别 | 侧重 | 状态 |
 |---|---|---|---|---|
-| 14 | 为什么需要倒排索引：tag 过滤如何找到 series | ★ | 通用原理 | ⬜ |
-| 15 | inmem 索引：结构、内存占用与启动时间 | ★ | 通用原理 | ⬜ |
-| 16 | TSI：series file、索引分区、log file 与 index file | ★ | 通用原理 | ⬜ |
-| 17 | 高基数问题：成因、症状、度量与治理 | ★ | 实际应用 | ⬜ |
-| 18 | 索引运维：混合索引、buildtsi、series file 压实 | ★ | 实际应用 | ⬜ |
+| 14 | [为什么需要倒排索引：tag 过滤如何找到 series](./t14-inverted-index) | ★ | 通用原理 | ✅ |
+| 15 | [inmem 索引：结构、内存占用与启动时间](./t15-inmem-index) | ★ | 通用原理 | ✅ |
+| 16 | [TSI：series file、索引分区、log file 与 index file](./t16-tsi) | ★ | 通用原理 | ✅ |
+| 17 | [高基数问题：成因、症状、度量与治理](./t17-high-cardinality) | ★ | 实际应用 | ✅ |
+| 18 | [索引运维：混合索引、buildtsi、series file 压实](./t18-index-ops) | ★ | 实际应用 | ✅ |
 
 ### 模块五 · InfluxQL 查询与执行
 
 | # | 专题 | 级别 | 侧重 | 状态 |
 |---|---|---|---|---|
-| 19 | InfluxQL 基础：SELECT、WHERE、时间范围与过滤差异 | ★ | 兼顾 | ⬜ |
-| 20 | GROUP BY time、fill、窗口对齐与时区 | ★ | 兼顾 | ⬜ |
-| 21 | 函数体系：聚合、选择器、转换函数 | ★ | 兼顾 | ⬜ |
-| 22 | 子查询、正则、多 measurement 与 SELECT INTO | ☆ | 兼顾 | ⬜ |
-| 23 | Schema 探索与元数据查询 | ☆ | 实际应用 | ⬜ |
-| 24 | 查询执行原理：从语句到结果 | ★ | 通用原理 | ⬜ |
-| 25 | 查询性能与保护机制 | ★ | 实际应用 | ⬜ |
-| 26 | Flux 在 1.x 中的位置 | ○ | 通用原理 | ⬜ |
+| 19 | [InfluxQL 基础：SELECT、WHERE、时间范围与过滤差异](./t19-influxql-basics) | ★ | 兼顾 | ✅ |
+| 20 | [GROUP BY time、fill、窗口对齐与时区](./t20-group-by-time) | ★ | 兼顾 | ✅ |
+| 21 | [函数体系：聚合、选择器、转换函数](./t21-functions) | ★ | 兼顾 | ✅ |
+| 22 | [子查询、正则、多 measurement 与 SELECT INTO](./t22-subquery-into-schema) | ☆ | 兼顾 | ✅ |
+| 23 | [Schema 探索与元数据查询](./t22-subquery-into-schema)（并入专题 22 笔记 1.4 节速查） | ☆ | 实际应用 | ✅ |
+| 24 | [查询执行原理：从语句到结果](./t24-query-execution) | ★ | 通用原理 | ✅ |
+| 25 | [查询性能与保护机制](./t25-query-protection) | ★ | 实际应用 | ✅ |
+| 26 | [Flux 在 1.x 中的位置](./t26-flux-in-1x) | ○ | 通用原理 | ✅ |
 
 ### 模块六 · 数据生命周期、时间语义与查询成本
 

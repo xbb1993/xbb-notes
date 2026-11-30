@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>InfluxDB 1.x TSI 一个分区内的 log 压实与 index file 合并</title>
+<style>
+  :root { --bg:#f7f7f5; --card:#fff; --ink:#222; --muted:#666; --line:#ddd;
+          --l0:#7a9cc6; --l1:#9fc5a8; --l2:#e3c27a; --l3:#d99a6c; --l4:#b57fb3; --l5:#8fb3b0; --l6:#c9a0a0; --l7:#a0a0c9; --hot:#e86a5a; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; background:var(--bg); color:var(--ink); }
+  header { padding:16px 20px 4px; }
+  h1 { font-size:20px; margin:0 0 6px; }
+  .sub { color:var(--muted); font-size:13px; line-height:1.6; }
+  .wrap { display:grid; grid-template-columns: 1fr 340px; gap:16px; padding:12px 20px 20px; }
+  @media (max-width: 900px) { .wrap { grid-template-columns: 1fr; } }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; margin-bottom:12px; }
+  .controls button { margin:0 6px 8px 0; padding:7px 12px; border:1px solid #bbb; border-radius:6px; background:#fff; cursor:pointer; font-size:13px; }
+  .controls button.primary { background:#2f5d8a; color:#fff; border-color:#2f5d8a; }
+  .controls button:disabled { opacity:.45; cursor:default; }
+  .layer { display:flex; align-items:center; min-height:54px; border-top:1px dashed var(--line); padding:6px 0; }
+  .layer:first-child { border-top:none; }
+  .lname { width:120px; flex:none; font-size:13px; color:var(--muted); line-height:1.4; }
+  .lname b { color:var(--ink); font-size:14px; }
+  .files { display:flex; flex-wrap:wrap; gap:6px; flex:1; align-items:center; }
+  .file { border-radius:6px; padding:4px 7px; font-size:11px; font-family:Consolas,monospace; color:#222;
+          border:1px solid rgba(0,0,0,.15); line-height:1.5; }
+  .file .ids { color:#444; }
+  .file .tomb { color:#b03a2e; }
+  .file.new { animation: pop .6s ease; }
+  .file.hit { outline:3px solid var(--hot); }
+  @keyframes pop { 0%{transform:scale(.4);opacity:0} 100%{transform:scale(1);opacity:1} }
+  .logbar { height:22px; background:#eee; border-radius:5px; overflow:hidden; flex:1; position:relative; max-width:360px; }
+  .logfill { height:100%; background:var(--l0); width:0; transition: width .3s; }
+  .loglabel { position:absolute; left:8px; top:2px; font-size:12px; }
+  .manifest { font-family:Consolas,monospace; font-size:12px; background:#fafafa; border:1px solid var(--line); border-radius:8px; padding:8px; white-space:pre-wrap; }
+  .log { font-size:12px; line-height:1.6; max-height:300px; overflow:auto; }
+  .log div { border-bottom:1px dotted #eee; padding:2px 0; }
+  .log .warn { color:#b03a2e; }
+  .rule { font-size:12.5px; line-height:1.7; color:#333; }
+  .rule code { background:#f0f0f0; padding:0 4px; border-radius:3px; }
+  .result { font-size:13px; margin-top:8px; padding:8px; background:#fff7e6; border:1px solid #f0d9a8; border-radius:6px; display:none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>TSI：一个分区内的 log 压实与 index file 合并</h1>
+  <div class="sub">模型：只画 shard 的一个分区（真实情况是 8 个分区，按 <code>xxhash(series key) &amp; 7</code> 分配）。为了便于观察，log 写满 4 条就压实（真实阈值是 1 MB，或非空且冷却 4 小时）。每条 series 只有一个 tag：<code>site = s(ID 除以 3 的余数)</code>。规则依据 1.13.2 源码 <code>tsdb/index/tsi1/partition.go</code>。</div>
+</header>
+<div class="wrap">
+  <div>
+    <div class="card controls">
+      <button class="primary" id="bWrite">写入 1 条新 series</button>
+      <button id="bWrite4">写入 4 条</button>
+      <button id="bDel">删除一条 series（写墓碑）</button>
+      <button id="bQuery">查询 site='s1'</button>
+      <button id="bRestart">重启</button>
+      <button id="bAuto">自动播放</button>
+      <button id="bReset">重置</button>
+      <div class="result" id="result"></div>
+    </div>
+    <div class="card" id="layers"></div>
+  </div>
+  <div>
+    <div class="card">
+      <b>MANIFEST（文件顺序：新 → 旧）</b>
+      <div class="manifest" id="manifest"></div>
+    </div>
+    <div class="card rule">
+      <b>规则</b><br>
+      ① 新 series 追加到活跃 log file（<code>L0-*.tsl</code>），同时更新它在内存里的小索引。<br>
+      ② log 满了 → 转为只读 → 压实成 <code>L1-*.tsi</code>（编号与 log 相同），然后新建一个 log。<br>
+      ③ 同一层有<b>相邻的 2 个</b>文件（<code>MaxIndexMergeCount = 2</code>）→ 合并成 1 个，放到下一层；L7 不再合并。<br>
+      ④ 查询要从新到旧遍历 MANIFEST 中的所有文件：新文件里的墓碑会遮住旧文件里的同一个 ID。<br>
+      ⑤ index file 只存 ID 集合，不存 key（key 在库级 series file 里）。<br>
+      ⑥ 重启：mmap 打开 index file，只重放 log。log 越大，内存越多、重启越慢。
+    </div>
+    <div class="card"><b>事件</b><div class="log" id="log"></div></div>
+  </div>
+</div>
+<script>
+const LOG_MAX = 4, MAX_LEVEL = 7;
+const colors = ['--l0','--l1','--l2','--l3','--l4','--l5','--l6','--l7'];
+let st, timer = null;
+function reset() {
+  st = { nextSeries: 1, nextFile: 2, live: new Set(),
+         log: { id: 1, entries: [] },      // entries: {op:'add'|'del', id}
+         files: [] };                       // index files, newest first: {level,id,adds:Set,tombs:Set,isNew}
+  document.getElementById('log').innerHTML = '';
+  hideResult(); ev('初始化：活跃 log L0-00000001.tsl（空）');
+  render();
+}
+function pad(n){ return String(n).padStart(8,'0'); }
+function fname(f){ return 'L' + f.level + '-' + pad(f.id) + '.tsi'; }
+function ev(msg, warn) { const d = document.createElement('div'); d.textContent = msg; if (warn) d.className='warn';
+  const l = document.getElementById('log'); l.prepend(d); }
+function hideResult(){ document.getElementById('result').style.display='none'; }
+function setOf(entries, op){ return new Set(entries.filter(e=>e.op===op).map(e=>e.id)); }
+
+function writeOne() {
+  const id = st.nextSeries++;
+  st.log.entries.push({op:'add', id}); st.live.add(id);
+  ev('series ID ' + id + '（site=s' + (id%3) + '）追加到 L0-' + pad(st.log.id) + '.tsl');
+  afterLogAppend();
+}
+function delOne() {
+  const arr = [...st.live]; if (!arr.length) { ev('没有可删除的 series', true); return; }
+  const id = arr[Math.floor(Math.random()*arr.length)];
+  st.live.delete(id); st.log.entries.push({op:'del', id});
+  ev('删除 series ID ' + id + '：在 log 中追加一条墓碑（旧文件里的记录不修改）');
+  afterLogAppend();
+}
+function afterLogAppend() {
+  hideResult();
+  if (st.log.entries.length >= LOG_MAX) {
+    const f = { level:1, id: st.log.id, adds: setOf(st.log.entries,'add'), tombs: setOf(st.log.entries,'del'), isNew:true };
+    ev('log 满（' + LOG_MAX + ' 条）→ 只读 → 压实成 ' + fname(f) + '，新建 L0-' + pad(st.nextFile) + '.tsl');
+    st.files.unshift(f);
+    st.log = { id: st.nextFile++, entries: [] };
+    compactLevels();
+  }
+  render();
+}
+function compactLevels() {
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let i = 0; i + 1 < st.files.length; i++) {
+      const a = st.files[i], b = st.files[i+1];          // a 较新，b 较旧，且相邻
+      if (a.level === b.level && a.level < MAX_LEVEL) {
+        const adds = new Set([...b.adds].filter(x => !a.tombs.has(x)));
+        a.adds.forEach(x => adds.add(x));
+        const tombs = new Set([...b.tombs, ...a.tombs].filter(x => !a.adds.has(x)));
+        const m = { level: a.level + 1, id: st.nextFile++, adds, tombs, isNew:true };
+        ev('同层相邻 2 个：' + fname(b) + ' + ' + fname(a) + ' → ' + fname(m) + '（墓碑按新旧顺序生效）');
+        st.files.splice(i, 2, m);
+        changed = true; break;
+      }
+    }
+  }
+}
+function query() {
+  const order = [{name:'L0-' + pad(st.log.id) + '.tsl', adds:setOf(st.log.entries,'add'), tombs:setOf(st.log.entries,'del'), log:true}]
+                .concat(st.files.map(f => ({name: fname(f), adds:f.adds, tombs:f.tombs, ref:f})));
+  const decided = new Map(); const steps = [];
+  for (const f of order) {
+    const hitA = [...f.adds].filter(x => x%3===1), hitT = [...f.tombs].filter(x => x%3===1);
+    hitT.forEach(x => { if (!decided.has(x)) decided.set(x, false); });
+    hitA.forEach(x => { if (!decided.has(x)) decided.set(x, true); });
+    steps.push(f.name + '：' + (hitA.length ? '{' + hitA.join(',') + '}' : '∅') + (hitT.length ? ' 墓碑{' + hitT.join(',') + '}' : ''));
+  }
+  const res = [...decided].filter(([,v]) => v).map(([k]) => k).sort((x,y)=>x-y);
+  st.files.forEach(f => f.hit = true); render(true);
+  const r = document.getElementById('result');
+  r.innerHTML = '<b>查询 site=\'s1\'：从新到旧查 ' + order.length + ' 个文件</b><br>' + steps.join('<br>') +
+    '<br><b>结果 ID 集合：{' + res.join(',') + '}</b>（文件越多，每次查询要查的地方越多 → 所以要合并）';
+  r.style.display = 'block';
+  ev('查询遍历了 ' + order.length + ' 个文件，结果 ' + res.length + ' 条 series');
+  setTimeout(() => { st.files.forEach(f => f.hit = false); render(); }, 1500);
+}
+function restart() {
+  hideResult();
+  ev('重启：mmap 打开 ' + st.files.length + ' 个 index file（不读入内存），重放 log 中的 ' + st.log.entries.length + ' 条记录重建内存小索引');
+}
+function render(keepHit) {
+  const L = document.getElementById('layers'); L.innerHTML = '';
+  // L0
+  const row0 = document.createElement('div'); row0.className = 'layer';
+  row0.innerHTML = '<div class="lname"><b>L0 log</b><br>.tsl，追加写</div>';
+  const fs0 = document.createElement('div'); fs0.className = 'files';
+  const pct = st.log.entries.length / LOG_MAX * 100;
+  const ents = st.log.entries.map(e => e.op==='add' ? '+' + e.id : '✝' + e.id).join(' ');
+  fs0.innerHTML = '<div class="logbar"><div class="logfill" style="width:' + pct + '%"></div><div class="loglabel">L0-' + pad(st.log.id) +
+                  '.tsl　' + st.log.entries.length + '/' + LOG_MAX + '　' + ents + '</div></div>';
+  row0.appendChild(fs0); L.appendChild(row0);
+  for (let lv = 1; lv <= MAX_LEVEL; lv++) {
+    const row = document.createElement('div'); row.className = 'layer';
+    row.innerHTML = '<div class="lname"><b>L' + lv + '</b><br>' + (lv===1 ? '由 log 压实而来' : '由 2 个 L' + (lv-1) + ' 合并') + '</div>';
+    const fs = document.createElement('div'); fs.className = 'files';
+    st.files.filter(f => f.level === lv).forEach(f => {
+      const d = document.createElement('div');
+      d.className = 'file' + (f.isNew ? ' new' : '') + (f.hit ? ' hit' : '');
+      d.style.background = 'var(' + colors[lv] + ')';
+      const adds = [...f.adds].sort((a,b)=>a-b), tombs = [...f.tombs].sort((a,b)=>a-b);
+      d.innerHTML = fname(f) + '<br><span class="ids">ID{' + adds.join(',') + '}</span>' + (tombs.length ? '<br><span class="tomb">墓碑{' + tombs.join(',') + '}</span>' : '');
+      fs.appendChild(d); f.isNew = false;
+    });
+    row.appendChild(fs); L.appendChild(row);
+  }
+  const names = ['L0-' + pad(st.log.id) + '.tsl'].concat(st.files.map(fname));
+  document.getElementById('manifest').textContent = '"files": [\n  "' + names.join('",\n  "') + '"\n]';
+}
+document.getElementById('bWrite').onclick = writeOne;
+document.getElementById('bWrite4').onclick = () => { for (let i=0;i<4;i++) writeOne(); };
+document.getElementById('bDel').onclick = delOne;
+document.getElementById('bQuery').onclick = query;
+document.getElementById('bRestart').onclick = restart;
+document.getElementById('bReset').onclick = () => { stopAuto(); reset(); };
+function stopAuto(){ if (timer) { clearInterval(timer); timer = null; document.getElementById('bAuto').textContent = '自动播放'; } }
+document.getElementById('bAuto').onclick = () => {
+  if (timer) { stopAuto(); return; }
+  document.getElementById('bAuto').textContent = '暂停';
+  let n = 0;
+  timer = setInterval(() => { n++; if (n % 9 === 0) delOne(); else writeOne(); if (n % 20 === 0) query(); }, 700);
+};
+reset();
+</script>
+</body>
+</html>

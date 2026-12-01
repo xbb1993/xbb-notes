@@ -73,7 +73,31 @@ ORDER BY time DESC LIMIT 1（365 天）    350 ms   53      10600
 
 - **直觉以为"取最新值只读最新的数据"，实际上不写时间范围时会打开全部 53 个 shard**，比限定 1 小时慢约 **60 倍**。
 - `last()` 与 `ORDER BY time DESC LIMIT 1` 在同样的时间范围下代价几乎相同：决定代价的是时间范围，不是写法。
-- 实践：最新读数查询**一定要限定时间范围**（例如最近一个上报周期的若干倍）；离线超过这个范围的表计会查不到，这恰好可以作为"离线"的判断依据。还要注意专题 19 的未来点问题，加上 `time <= now()`。
+
+为什么 InfluxQL 的 `last()` 不是"从最新的 shard 往前找，找到就停"？看执行路径（1.6.6、1.13.2、2.10.1 源码一致）：
+
+```
+tsdb/shard.go  Shards.CreateIterator：
+  for _, sh := range 时间范围覆盖的全部 shard {   ← 没有按时间排序后提前退出
+      itr := sh.CreateIterator(...)               ← 每个 shard 内：last 改写为 Limit=1、降序，只取 1 个点
+  }
+  Merge(itrs) → last 归约                         ← 拿到每个 shard 的候选点，比较后取最新
+```
+
+shard 内的"只取 1 个点"优化减少的是每个 shard 读多少，不是读多少个 shard；合并阶段必须拿到每个 shard 的候选点才能比较，所以每个 shard 都要解码一个块。同一块表、只差时间范围的对比：
+
+```
+单表 last 限 3 天       0.8 ms    shards=2    blocks=2
+单表 last 限 182 天     2.0 ms    shards=27   blocks=27
+200 表 last 限 3 天     11.2 ms   shards=2    blocks=400
+200 表 last 限 182 天   186.1 ms  shards=27   blocks=5400
+```
+
+单表查询的绝对差距只有 1 毫秒多，在应用层几乎感觉不到，容易得出"范围大小无所谓"的错觉；但 `blocks` 等于 shard 数，说明并没有提前停止。在生产中差距会被放大：shard 时长越短打开得越多（6 个月的范围，1 天 shard 约 180 个），旧 shard 的块不一定在页缓存中，每个 shard 还要各做一次 TSI 索引查找（专题 16），查询频率高时累积起来可观。用 `EXPLAIN` 比较两个时间范围的 `NUMBER OF SHARDS` / `NUMBER OF BLOCKS` 就能在生产上确认（EXPLAIN 不执行查询）。
+
+**Flux 的 `|> last()` 走的是另一条路径，行为不同**（1.x 从 1.7 起需开启 `flux-enabled`；2.x 默认）。存储读取层 `services/storage/store.go` 的 `findShardIDs` 在 `last` 时把 shard group 按时间**倒序**排列，`storage/reads` 把单窗口的 `last` 实现为"降序游标 + 只取 1 个点"，多 shard 游标只有在当前 shard 读空时才打开下一个 shard，所以第一个有数据的 shard 命中后就停止，长短范围的代价基本相同。所以讨论 `last()` 的代价时要先分清是 InfluxQL 还是 Flux，而不是版本。Flux 侧的结论来自源码（1.13.2、2.10.1），云端 1.6.7 没有 Flux，未实测。
+
+实践：InfluxQL 的最新读数查询**一定要限定时间范围**（例如最近一个上报周期的若干倍），离线超过这个范围的表计会查不到，这恰好可以作为"离线"的判断依据；还要加上 `time <= now()` 排除未来点（专题 19）。入库服务为了计算 diff 而查询"上一条读数"的场景，见专题 30 的 1.9 节。
 
 ### 1.5 场景四：单块表一年的曲线
 
@@ -134,6 +158,7 @@ field raw > 1e9（结果为 0）   80.6 ms  2400     2400    空
 | 降采样 RP | 快一些 | 200 表 × 一年：日 RP 快约 64 倍；但范围必须对齐窗口，否则结果偏差 |
 | 最新读数 last() | 只读最新数据 | 不写时间范围要打开全部 shard，慢约 60 倍 |
 | last() vs ORDER BY DESC LIMIT 1 | last() 更快 | 时间范围相同时代价相同 |
+| InfluxQL last() 查 3 天与查 6 个月 | 从最新 shard 往前找，命中即停，代价一样 | 范围内每个 shard 都打开（2 vs 27 个块）；只有 Flux 的 last() 才会命中即停 |
 | 聚合 vs 原始点 | 聚合更便宜 | 窗口数接近点数时，聚合反而慢 2.7 倍 |
 | `!=` 排除一个值 | 很便宜 | 等于选中其余全部 series |
 | field 条件筛掉大部分数据 | 能减少读取 | 读取翻倍（多一个条件 cursor），比不加条件还慢 |

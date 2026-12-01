@@ -37,6 +37,8 @@
 ⑤ 输出（emitter）：按 series 分组成行，JSON 分块返回给客户端
 ```
 
+以上是 InfluxQL 的路径。Flux（`/api/v2/query`）不经过这套查询引擎，而是直接调用存储读取层（`services/storage`、`storage/reads`）：按 series 逐条、按 shard 逐个**惰性**打开游标，部分聚合（如单窗口的 `last`）还会把 shard 倒序排列、命中即停（专题 26、31）。同一个需求用两种语言写，代价可能不同。
+
 ### 1.2 阶段 ③ 的展开：cursor 是怎么读数据的
 
 ```

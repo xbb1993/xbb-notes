@@ -94,6 +94,7 @@ const influxdbSidebar = [
   group('influxdb', '模块三 · 存储引擎 TSM', ['t08-wal-cache', 't09-tsm-file', 't11-compaction', 't12-delete-update']),
   group('influxdb', '模块四 · 索引与基数', ['t14-inverted-index', 't15-inmem-index', 't16-tsi', 't17-high-cardinality', 't18-index-ops']),
   group('influxdb', '模块五 · InfluxQL 查询与执行', ['t19-influxql-basics', 't20-group-by-time', 't21-functions', 't22-subquery-into-schema', 't24-query-execution', 't25-query-protection', 't26-flux-in-1x']),
+  group('influxdb', '模块六 · 数据生命周期、时间语义与查询成本', ['t27-rp-design', 't28-continuous-query', 't29-late-data', 't30-cumulative-counter', 't31-query-cost']),
 ]
 
 export default defineConfig({

@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>InfluxDB 1.x CQ 执行时间线：基础 CQ vs RESAMPLE FOR</title>
+<style>
+  :root { --bg:#f7f7f5; --card:#fff; --ink:#222; --muted:#666; --line:#ddd; --ok:#7a9cc6; --late:#e86a5a; --bf:#e3a03c; --good:#5b9e6b; --bad:#c94f4f; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; background:var(--bg); color:var(--ink); }
+  header { padding:16px 20px 4px; }
+  h1 { font-size:20px; margin:0 0 6px; }
+  .sub { color:var(--muted); font-size:13px; line-height:1.6; }
+  .wrap { display:grid; grid-template-columns: 1fr 320px; gap:16px; padding:12px 20px 20px; }
+  @media (max-width: 950px) { .wrap { grid-template-columns: 1fr; } }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; margin-bottom:12px; }
+  .controls button, .controls select { margin:0 6px 8px 0; padding:7px 12px; border:1px solid #bbb; border-radius:6px; background:#fff; cursor:pointer; font-size:13px; }
+  .controls button.primary { background:#2f5d8a; color:#fff; border-color:#2f5d8a; }
+  .status { font-size:15px; margin-bottom:8px; }
+  .status b { font-family:Consolas,monospace; font-size:18px; }
+  .pill { display:inline-block; padding:2px 8px; border-radius:10px; font-size:12px; margin-left:8px; color:#fff; }
+  table { border-collapse:collapse; width:100%; font-size:12.5px; }
+  th, td { border:1px solid var(--line); padding:5px 4px; text-align:center; vertical-align:top; }
+  th { background:#fafafa; font-weight:600; }
+  td.rowname { text-align:left; width:150px; color:var(--muted); background:#fafafa; }
+  td.now { outline:2px solid #2f5d8a; outline-offset:-2px; }
+  td.down { background:repeating-linear-gradient(45deg,#f3f3f3,#f3f3f3 6px,#e6e6e6 6px,#e6e6e6 12px); }
+  .dots { display:flex; flex-wrap:wrap; gap:2px; justify-content:center; min-height:18px; }
+  .dot { width:9px; height:9px; border-radius:50%; background:var(--ok); }
+  .dot.late { background:var(--late); width:12px; height:12px; }
+  .dot.bf { background:var(--bf); }
+  .val { font-family:Consolas,monospace; font-size:13px; }
+  .val.good { color:var(--good); font-weight:600; }
+  .val.bad { color:var(--bad); font-weight:600; }
+  .flash { animation: fl 1s ease; }
+  @keyframes fl { 0% { background:#fff3c4; } 100% { background:transparent; } }
+  .legend span { display:inline-flex; align-items:center; gap:4px; margin-right:12px; font-size:12px; color:var(--muted); }
+  .log { font-size:12px; line-height:1.6; max-height:340px; overflow:auto; }
+  .log div { border-bottom:1px dotted #eee; padding:2px 0; }
+  .rule { font-size:12.5px; line-height:1.7; }
+  code { background:#f0f0f0; padding:0 4px; border-radius:3px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>CQ 执行时间线：基础 CQ vs RESAMPLE FOR</h1>
+  <div class="sub">按专题 28 的真实实验场景回放：每 10 秒一个点（diff=1）；06:15:47 到达一个时间为 06:13:33、diff=100 的迟到点；06:16:17～06:18:17 停机，恢复后设备集中补传停机期间的 12 个点。两个 CQ 都是 <code>GROUP BY time(1m)</code>，计算 <code>sum(diff)</code>。规则依据 1.13.2 源码 <code>services/continuous_querier/service.go</code>。</div>
+</header>
+<div class="wrap">
+  <div>
+    <div class="card controls">
+      <button class="primary" id="bPlay">播放</button>
+      <button id="bStep">前进 10 秒</button>
+      <button id="bMin">前进到下一分钟</button>
+      <button id="bReset">重置</button>
+      速度 <select id="sSpeed"><option value="60">快</option><option value="20" selected>中</option><option value="5">慢</option></select>
+      RESAMPLE FOR <select id="sFor"><option value="1">1m（等同基础）</option><option value="2">2m</option><option value="3" selected>3m</option><option value="5">5m</option></select>
+      <div class="status">时钟 <b id="clock">06:13:00</b><span id="srv" class="pill" style="background:#5b9e6b">运行中</span></div>
+      <div class="legend"><span><i class="dot"></i>准时到达</span><span><i class="dot late"></i>迟到点 diff=100</span><span><i class="dot bf"></i>停机后补传</span><span>绿色 = 与原始数据一致　红色 = 缺失或偏小</span></div>
+    </div>
+    <div class="card"><table id="tbl"></table></div>
+  </div>
+  <div>
+    <div class="card rule">
+      <b>规则</b><br>
+      ① 每到整分钟执行：基础 CQ 只算刚结束的 1 个窗口；RESAMPLE FOR N 算最近 N 个窗口，后算的结果覆盖先算的。<br>
+      ② 窗口算过之后再到达的数据，基础 CQ 永远不会再算。<br>
+      ③ 上次执行时间只记在内存（<code>lastRuns</code>）：停机期间应执行的窗口，重启后不补算。<br>
+      ④ RESAMPLE FOR 能覆盖"晚到时长 &lt; FOR"的数据；更晚的只能手工 SELECT INTO 重算。<br>
+      试试把 FOR 改成 1m、2m、5m，观察 06:13、06:16、06:17 三列的变化。
+    </div>
+    <div class="card"><b>事件</b><div class="log" id="log"></div></div>
+  </div>
+</div>
+<script>
+const MIN0 = 13, NCOL = 8;                        // 06:13 ~ 06:20
+const DOWN = [3*60+17, 5*60+17];                  // 停机区间（相对 06:13:00 的秒数）
+const END = 8*60+10;
+function fmt(s){ const m = MIN0 + Math.floor(s/60), ss = s%60; return '06:' + String(m).padStart(2,'0') + ':' + String(ss).padStart(2,'0'); }
+function buildArrivals(){
+  const a = [];
+  for (let ts = 17; ts < DOWN[0]; ts += 10) a.push({ts, at: ts, d:1, kind:'ok'});
+  a.push({ts: 33, at: 2*60+47, d:100, kind:'late'});
+  for (let ts = DOWN[0]+3; ts < DOWN[1]; ts += 10) a.push({ts, at: DOWN[1]+1, d:1, kind:'bf'});
+  for (let ts = DOWN[1]+10; ts < 7*60+50; ts += 10) a.push({ts, at: ts, d:1, kind:'ok'});
+  return a;
+}
+let st, timer = null;
+function reset(){
+  stop();
+  st = { t:0, arr: buildArrivals(), got: [], basic: {}, rs: {}, flashB:-1, flashR:new Set(), up:true };
+  document.getElementById('log').innerHTML = '';
+  log('06:13:00 开始；两个 CQ 已创建');
+  render();
+}
+function log(m){ const d = document.createElement('div'); d.textContent = m; document.getElementById('log').prepend(d); }
+function srcSum(w){ let s=0,n=0; st.got.forEach(p=>{ if (Math.floor(p.ts/60)===w){ s+=p.d; n++; } }); return [s,n]; }
+function runCQ(now, isRestart){
+  const w = Math.floor(now/60) - 1;            // 刚结束的窗口
+  const F = +document.getElementById('sFor').value;
+  if (w >= 0) {
+    const [s,n] = srcSum(w);
+    if (n>0) st.basic[w] = s;
+    st.flashB = w;
+    log(fmt(now) + ' 基础 CQ 计算 06:' + String(MIN0+w).padStart(2,'0') + ' 窗口 → ' + (n>0 ? s : '无数据，不写') + (isRestart ? '（重启后按当前时间执行）' : ''));
+  }
+  st.flashR = new Set();
+  const ws = [];
+  for (let k = w; k > w - F && k >= 0; k--) { const [s,n] = srcSum(k); if (n>0) st.rs[k] = s; st.flashR.add(k); ws.push('06:'+String(MIN0+k).padStart(2,'0')+'='+(n>0?s:'-')); }
+  if (ws.length) log(fmt(now) + ' RESAMPLE FOR ' + F + 'm 重算 ' + ws.reverse().join(' '));
+}
+function tick(){
+  if (st.t >= END) { stop(); return; }
+  st.t++;
+  const t = st.t;
+  if (t === DOWN[0]) { st.up = false; log(fmt(t) + ' 停机'); }
+  if (t === DOWN[1]) { st.up = true; log(fmt(t) + ' 恢复启动'); runCQ(t, true); }
+  st.arr.filter(p => p.at === t).forEach(p => {
+    if (!st.up) return;
+    st.got.push(p);
+    if (p.kind === 'late') log(fmt(t) + ' 迟到点到达：时间 ' + fmt(p.ts) + ' diff=100（晚到 ' + (p.at-p.ts) + ' 秒）');
+  });
+  if (t === DOWN[1]+1) log(fmt(t) + ' 设备补传停机期间的 ' + st.arr.filter(p=>p.kind==='bf').length + ' 个点');
+  if (t % 60 === 0 && st.up && t !== DOWN[1]) runCQ(t, false);
+  render();
+}
+function render(){
+  document.getElementById('clock').textContent = fmt(st.t);
+  const srv = document.getElementById('srv');
+  srv.textContent = st.up ? '运行中' : '停机'; srv.style.background = st.up ? '#5b9e6b' : '#c94f4f';
+  const cur = Math.floor(st.t/60);
+  let h = '<tr><th></th>';
+  for (let w=0; w<NCOL; w++) h += '<th>06:' + String(MIN0+w).padStart(2,'0') + '</th>';
+  h += '</tr><tr><td class="rowname">已到达的点</td>';
+  for (let w=0; w<NCOL; w++){
+    const down = (w*60+60 > DOWN[0] && w*60 < DOWN[1]);
+    h += '<td class="' + (w===cur?'now ':'') + (down?'down':'') + '"><div class="dots">';
+    st.got.filter(p=>Math.floor(p.ts/60)===w).forEach(p => h += '<i class="dot ' + (p.kind==='ok'?'':p.kind) + '"></i>');
+    h += '</div></td>';
+  }
+  h += '</tr><tr><td class="rowname">原始数据 sum(diff)</td>';
+  const truth = [];
+  for (let w=0; w<NCOL; w++){ const [s,n] = srcSum(w); truth[w] = n>0 ? s : null; h += '<td class="val">' + (n>0 ? s : '') + '</td>'; }
+  const row = (name, obj, flash) => {
+    let r = '<tr><td class="rowname">' + name + '</td>';
+    for (let w=0; w<NCOL; w++){
+      const v = obj[w]; const done = (w+1)*60 <= st.t;
+      let cls = 'val';
+      if (done && truth[w] !== null) cls += (v === truth[w]) ? ' good' : ' bad';
+      const fl = (typeof flash === 'number' ? flash === w : flash.has(w)) && st.t % 60 <= 1 ? ' flash' : '';
+      r += '<td class="' + cls + fl + '">' + (v === undefined ? (done && truth[w]!==null ? '（无）' : '') : v) + '</td>';
+    }
+    return r + '</tr>';
+  };
+  h += '</tr>' + row('cq_basic', st.basic, st.flashB) + row('cq_rs（FOR ' + document.getElementById('sFor').value + 'm）', st.rs, st.flashR);
+  document.getElementById('tbl').innerHTML = h;
+}
+function play(){ if (timer) return stop(); document.getElementById('bPlay').textContent = '暂停';
+  timer = setInterval(tick, 1000 / +document.getElementById('sSpeed').value); }
+function stop(){ if (timer) clearInterval(timer); timer = null; document.getElementById('bPlay').textContent = '播放'; }
+document.getElementById('bPlay').onclick = play;
+document.getElementById('bStep').onclick = () => { for (let i=0;i<10;i++) tick(); };
+document.getElementById('bMin').onclick = () => { do { tick(); } while (st.t % 60 !== 0 && st.t < END); };
+document.getElementById('bReset').onclick = reset;
+document.getElementById('sFor').onchange = reset;
+document.getElementById('sSpeed').onchange = () => { if (timer) { stop(); play(); } };
+reset();
+</script>
+</body>
+</html>

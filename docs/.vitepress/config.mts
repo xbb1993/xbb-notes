@@ -91,11 +91,14 @@ const influxdbSidebar = [
   // 每完成一篇笔记，在这里用 group('influxdb', '模块名', ['slug', ...]) 追加一组
   group('influxdb', '模块一 · 全景与快速入门', ['t01-overview']),
   group('influxdb', '模块二 · 数据模型', ['t02-data-model', 't03-series', 't04-rp-shard', 't05-line-protocol', 't06-schema-design']),
-  group('influxdb', '模块三 · 存储引擎 TSM', ['t08-wal-cache', 't09-tsm-file', 't11-compaction', 't12-delete-update']),
+  group('influxdb', '模块三 · 存储引擎 TSM', ['t07-engine-history', 't08-wal-cache', 't09-tsm-file', 't10-compression', 't11-compaction', 't12-delete-update', 't13-filesystem-shard-lifecycle']),
   group('influxdb', '模块四 · 索引与基数', ['t14-inverted-index', 't15-inmem-index', 't16-tsi', 't17-high-cardinality', 't18-index-ops']),
   group('influxdb', '模块五 · InfluxQL 查询与执行', ['t19-influxql-basics', 't20-group-by-time', 't21-functions', 't22-subquery-into-schema', 't24-query-execution', 't25-query-protection', 't26-flux-in-1x']),
   group('influxdb', '模块六 · 数据生命周期、时间语义与查询成本', ['t27-rp-design', 't28-continuous-query', 't29-late-data', 't30-cumulative-counter', 't31-query-cost']),
   group('influxdb', '模块七 · 写入与接入工程', ['t32-write-api', 't33-write-tuning', 't34-telegraf-ingest', 't35-import-export-revision', 't36-ecosystem']),
+  group('influxdb', '模块八 · 运维、安全与监控', ['t37-config', 't38-auth-https', 't39-backup-restore', 't40-self-monitoring', 't41-capacity-planning', 't42-upgrade-migration']),
+  group('influxdb', '模块九 · 诊断、高可用与综合', ['t43-troubleshooting', 't44-ha-scaling', 't45-capstone']),
+  group('influxdb', '模块十 · InfluxDB 后续版本与时序数据库选型', ['t46-influxdb-2x-3x', 't47-tsdb-landscape', 't48-tsdb-selection']),
 ]
 
 export default defineConfig({

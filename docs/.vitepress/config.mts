@@ -2,6 +2,7 @@ import { defineConfig } from 'vitepress'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
+import { buildNav } from './catalog'
 
 const docsRoot = fileURLToPath(new URL('..', import.meta.url))
 
@@ -111,19 +112,13 @@ const rabbitmqSidebar = [
 export default defineConfig({
   lang: 'zh-CN',
   title: "Engineer's Notes",
-  description: '后端技术学习笔记：Redis、MQTT、MySQL、InfluxDB、RabbitMQ、系统架构师等',
+  description: '后端技术学习笔记：数据库、消息中间件、分布式与架构等',
   base: '/xbb-notes/',
   cleanUrls: true,
   lastUpdated: true,
   themeConfig: {
-    nav: [
-      { text: 'Redis', link: '/redis/' },
-      { text: 'MQTT', link: '/mqtt/' },
-      { text: 'MySQL', link: '/mysql/' },
-      { text: 'InfluxDB', link: '/influxdb/' },
-      { text: 'RabbitMQ', link: '/rabbitmq/' },
-      { text: '系统架构师', link: '/architect/' },
-    ],
+    // 顶部菜单由 catalog.ts 生成：大类 → 下拉菜单，小类 → 分组标题，主题 → 条目
+    nav: buildNav(),
     sidebar: {
       '/redis/': redisSidebar,
       '/architect/': architectSidebar,

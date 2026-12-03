@@ -98,13 +98,20 @@ const influxdbSidebar = [
   group('influxdb', '模块七 · 写入与接入工程', ['t32-write-api', 't33-write-tuning', 't34-telegraf-ingest', 't35-import-export-revision', 't36-ecosystem']),
   group('influxdb', '模块八 · 运维、安全与监控', ['t37-config', 't38-auth-https', 't39-backup-restore', 't40-self-monitoring', 't41-capacity-planning', 't42-upgrade-migration']),
   group('influxdb', '模块九 · 诊断、高可用与综合', ['t43-troubleshooting', 't44-ha-scaling', 't45-capstone']),
-  group('influxdb', '模块十 · InfluxDB 后续版本与时序数据库选型', ['t46-influxdb-2x-3x', 't47-tsdb-landscape', 't48-tsdb-selection']),
+  group('influxdb', '模块十 · InfluxDB 后续版本与时序数据库选型', ['t46-influxdb-2x-3x', 't47-tsdb-landscape', 't48-tsdb-selection', 't49-influxdb3-internals']),
+]
+
+const rabbitmqSidebar = [
+  { text: '学习总览', items: [{ text: '路线图与目录', link: '/rabbitmq/' }] },
+  // 每完成一篇笔记，在这里用 group('rabbitmq', '模块名', ['slug', ...]) 追加一组；速览合集（专题 13～17）单独放一组 '速览合集'
+  group('rabbitmq', '核心模块一 · 全景与路由', ['t01-overview', 't02-routing']),
+  group('rabbitmq', '核心模块二 · 不丢：三段可靠性与端到端', ['t03-persistence']),
 ]
 
 export default defineConfig({
   lang: 'zh-CN',
   title: "Engineer's Notes",
-  description: '后端技术学习笔记：Redis、MQTT、MySQL、InfluxDB、系统架构师等',
+  description: '后端技术学习笔记：Redis、MQTT、MySQL、InfluxDB、RabbitMQ、系统架构师等',
   base: '/xbb-notes/',
   cleanUrls: true,
   lastUpdated: true,
@@ -114,6 +121,7 @@ export default defineConfig({
       { text: 'MQTT', link: '/mqtt/' },
       { text: 'MySQL', link: '/mysql/' },
       { text: 'InfluxDB', link: '/influxdb/' },
+      { text: 'RabbitMQ', link: '/rabbitmq/' },
       { text: '系统架构师', link: '/architect/' },
     ],
     sidebar: {
@@ -122,6 +130,7 @@ export default defineConfig({
       '/mysql/': mysqlSidebar,
       '/mqtt/': mqttSidebar,
       '/influxdb/': influxdbSidebar,
+      '/rabbitmq/': rabbitmqSidebar,
     },
     search: {
       provider: 'local',

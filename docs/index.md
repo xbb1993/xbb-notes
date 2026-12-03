@@ -30,8 +30,12 @@ features:
     details: 10 个模块、55 个专题全部完成：索引与 B+ 树、优化器、事务与 MVCC、锁、日志与崩溃恢复、复制与高可用、生产诊断、分布式架构，配套实验与可交互图解，共 37 篇。
     link: /mysql/
     linkText: 查看目录
-  - title: InfluxDB（学习中）
-    details: 以生产在用的 1.13.2 为基线，10 个模块、48 个专题：数据模型、TSM 存储引擎、索引与基数、InfluxQL 与查询成本、降采样与累计量计算、写入与运维诊断，最后对比 2.x/3.x 与主流时序数据库并做选型。
+  - title: InfluxDB（已完成）
+    details: 以 1.13.2 为基线，10 个模块、48 个专题全部完成：数据模型、TSM 存储引擎、索引与基数、InfluxQL 与查询成本、降采样与累计量计算、写入与运维诊断，最后对比 2.x/3.x 与主流时序数据库并做选型，共 47 篇。
     link: /influxdb/
+    linkText: 查看目录
+  - title: RabbitMQ（学习中）
+    details: 以 4.4.x 为基线、3.13 为对照，围绕"消息不丢、确保执行"：12 个核心专题深讲（路由、持久化、publisher confirm、消费确认与保序、幂等与 outbox、quorum 队列、集群故障、死信重试、延迟消息、流控积压、综合演练），另有 5 篇速览合集。
+    link: /rabbitmq/
     linkText: 查看路线图
 ---

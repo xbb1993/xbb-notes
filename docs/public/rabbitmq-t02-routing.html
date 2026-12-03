@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RabbitMQ 专题 2：交换机路由模拟器</title>
+<style>
+  :root { --bg:#fafaf7; --fg:#1f2328; --muted:#6b7280; --card:#fff; --line:#d0d7de;
+          --ex:#2563eb; --q:#059669; --gw:#7c3aed; --bad:#dc2626; --ae:#b45309; --hl:#fef3c7; --ok:#15803d; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#16181d; --fg:#e6e6e6; --muted:#9aa0a6; --card:#1f232a; --line:#3a3f47; --hl:#3b3216; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:20px; font:14px/1.6 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; background:var(--bg); color:var(--fg); }
+  h1 { font-size:18px; margin:0 0 4px; } .sub { color:var(--muted); margin-bottom:12px; }
+  .grid { display:grid; grid-template-columns: 360px 1fr; gap:16px; max-width:1150px; }
+  @media (max-width: 900px) { .grid { grid-template-columns:1fr; } }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; }
+  .card h2 { font-size:14px; margin:0 0 8px; }
+  label { display:block; margin:6px 0; }
+  input[type=text], select { font:inherit; padding:3px 6px; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--fg); }
+  button { font:inherit; padding:4px 12px; border-radius:6px; border:1px solid var(--line); background:var(--card); color:var(--fg); cursor:pointer; }
+  button.primary { background:var(--ex); color:#fff; border-color:var(--ex); }
+  table { border-collapse:collapse; width:100%; font-size:13px; }
+  td { padding:2px 4px; } td input { width:100%; }
+  .stage { position:relative; height:380px; background:var(--card); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+  .node { position:absolute; border:2px solid; border-radius:8px; padding:4px 8px; background:var(--card); font-size:13px; text-align:center; }
+  #pub { left:16px; top:160px; width:100px; border-color:var(--gw); }
+  #exch { left:170px; top:150px; width:140px; border-color:var(--ex); }
+  .queue { left:420px; width:200px; border-color:var(--q); text-align:left; }
+  .queue.ae { border-color:var(--ae); }
+  .queue .n { float:right; font-weight:600; }
+  #ae { left:170px; top:300px; width:140px; border-color:var(--ae); }
+  .dot { position:absolute; width:14px; height:14px; border-radius:50%; background:#f59e0b; transition:left .7s ease, top .7s ease, opacity .5s; z-index:5; }
+  .dot.ret { background:var(--bad); }
+  .log { font-size:13px; max-height:260px; overflow:auto; }
+  .log div { padding:1px 0; }
+  .y { color:var(--ok); } .n2 { color:var(--muted); } .bad { color:var(--bad); font-weight:600; } .aec { color:var(--ae); font-weight:600; }
+  code { background:var(--bg); padding:0 4px; border-radius:4px; }
+  .hint { color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body>
+<h1>交换机路由模拟器</h1>
+<div class="sub">RabbitMQ 专题 2 配套。选交换机类型、改绑定和 routing key，观察消息进了哪些队列；路由失败时，mandatory 与备用交换机（AE）分别起什么作用。名称与数据均为虚构。</div>
+
+<div class="grid">
+  <div>
+    <div class="card">
+      <h2>1. 交换机与绑定</h2>
+      <label>交换机类型：
+        <select id="type">
+          <option value="direct">direct（键完全相等）</option>
+          <option value="fanout">fanout（不看键）</option>
+          <option value="topic" selected>topic（分段 + * / #）</option>
+        </select>
+      </label>
+      <table id="binds"><thead><tr><td class="hint">binding key</td><td class="hint">→ 队列</td><td></td></tr></thead><tbody></tbody></table>
+      <button id="addb" style="margin-top:6px">+ 加一条绑定</button>
+      <div class="hint">headers 类型未包含在模拟器中（专题 2 ○ 级内容）。</div>
+    </div>
+    <div class="card" style="margin-top:12px">
+      <h2>2. 发布一条消息</h2>
+      <label>routing key：<input type="text" id="rk" value="meter.m1.reading" size="22"></label>
+      <div class="hint">试试：<code>meter.reading</code>、<code>meter</code>、<code>meter.m1.reading.raw</code>、<code>raeding</code></div>
+      <label><input type="checkbox" id="mand"> mandatory（路由不到就退回）</label>
+      <label><input type="checkbox" id="aeon"> 给交换机配备用交换机 AE（fanout → <code>meter.unrouted.q</code>）</label>
+      <button class="primary" id="go">发布</button>
+      <button id="clear">清空队列计数</button>
+    </div>
+  </div>
+  <div>
+    <div class="stage" id="stage">
+      <div class="node" id="pub"><b>生产者</b><br><span class="hint">confirm 已开启</span></div>
+      <div class="node" id="exch"><b>交换机</b><br><span id="extype"></span></div>
+      <div class="node" id="ae" style="display:none"><b>备用交换机</b><br><span class="hint">fanout</span></div>
+    </div>
+    <div class="card" style="margin-top:12px">
+      <h2>路由过程</h2>
+      <div class="log" id="log"><div class="n2">点"发布"开始。</div></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const presets = {
+  direct: [["reading","meter.readings"],["reading","meter.alerts"],["alarm","meter.alarms"]],
+  fanout: [["","meter.readings"],["","meter.alerts"]],
+  topic:  [["meter.#","q.all"],["meter.*.reading","q.reading"],["meter.m1.*","q.m1"]],
+};
+const counts = {};
+function topicMatch(pat, key) {
+  const p = pat.split("."), k = key.split(".");
+  function m(i, j) {
+    if (i === p.length) return j === k.length;
+    if (p[i] === "#") { for (let t = j; t <= k.length; t++) if (m(i + 1, t)) return true; return false; }
+    if (j === k.length) return false;
+    if (p[i] === "*" || p[i] === k[j]) return m(i + 1, j + 1);
+    return false;
+  }
+  return m(0, 0);
+}
+function explainTopic(pat, key) {
+  const ok = topicMatch(pat, key);
+  if (ok) return "命中";
+  const p = pat.split("."), k = key.split(".");
+  if (!pat.includes("#") && p.length !== k.length) return `段数不同（模式 ${p.length} 段，键 ${k.length} 段，* 只能匹配恰好一段）`;
+  return "某一段不相等";
+}
+function renderBinds() {
+  const tb = $("binds").querySelector("tbody"); tb.innerHTML = "";
+  presets.cur.forEach((b, idx) => {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td><input type="text" value="${b[0]}" ${$("type").value==="fanout"?"disabled placeholder='(不看键)'":""}></td><td><input type="text" value="${b[1]}"></td><td><button>✕</button></td>`;
+    const [k, q] = tr.querySelectorAll("input");
+    k.oninput = () => { b[0] = k.value; };
+    q.oninput = () => { b[1] = q.value; drawQueues(); };
+    tr.querySelector("button").onclick = () => { presets.cur.splice(idx, 1); renderBinds(); drawQueues(); };
+    tb.appendChild(tr);
+  });
+  $("extype").textContent = $("type").value;
+}
+function queueNames() {
+  const s = [...new Set(presets.cur.map(b => b[1]).filter(Boolean))];
+  if ($("aeon").checked) s.push("meter.unrouted.q");
+  return s;
+}
+function drawQueues() {
+  document.querySelectorAll(".queue").forEach(e => e.remove());
+  const names = queueNames();
+  const gap = Math.min(64, 340 / Math.max(names.length, 1));
+  names.forEach((n, i) => {
+    const d = document.createElement("div");
+    d.className = "node queue" + (n === "meter.unrouted.q" ? " ae" : "");
+    d.id = "q_" + n; d.style.top = (16 + i * gap) + "px";
+    d.innerHTML = `${n}<span class="n">${counts[n] || 0}</span>`;
+    $("stage").appendChild(d);
+  });
+  $("ae").style.display = $("aeon").checked ? "block" : "none";
+}
+function center(el) { return [el.offsetLeft + el.offsetWidth / 2 - 7, el.offsetTop + el.offsetHeight / 2 - 7]; }
+function fly(from, to, cls, cb, fade) {
+  const d = document.createElement("div"); d.className = "dot " + (cls || "");
+  const [x0, y0] = center(from); d.style.left = x0 + "px"; d.style.top = y0 + "px";
+  $("stage").appendChild(d);
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    if (to) { const [x1, y1] = center(to); d.style.left = x1 + "px"; d.style.top = y1 + "px"; }
+    else { d.style.left = (from.offsetLeft + 40) + "px"; d.style.top = "350px"; d.style.opacity = 0; }
+  }));
+  setTimeout(() => { if (fade !== false) d.remove(); cb && cb(); }, 800);
+}
+function log(html) { const d = document.createElement("div"); d.innerHTML = html; $("log").appendChild(d); $("log").scrollTop = 1e9; }
+function bump(q) { counts[q] = (counts[q] || 0) + 1; drawQueues(); }
+function publish() {
+  const type = $("type").value, key = $("rk").value.trim(), mand = $("mand").checked, ae = $("aeon").checked;
+  $("log").innerHTML = "";
+  log(`发布：exchange 类型 <b>${type}</b>，routing key = <code>${key || "(空)"}</code>，mandatory = ${mand}`);
+  fly($("pub"), $("exch"), "", () => {
+    const hits = new Set();
+    presets.cur.forEach(([bk, q]) => {
+      if (!q) return;
+      let ok, why;
+      if (type === "fanout") { ok = true; why = "fanout 不比较键"; }
+      else if (type === "direct") { ok = bk === key; why = ok ? "完全相等" : `<code>${bk}</code> ≠ <code>${key}</code>`; }
+      else { ok = topicMatch(bk, key); why = explainTopic(bk, key); }
+      log(`比较绑定 <code>${bk || "(无键)"}</code> → ${q}：<span class="${ok ? "y" : "n2"}">${ok ? "✓ " : "✗ "}${why}</span>`);
+      if (ok) hits.add(q);
+    });
+    if (hits.size) {
+      log(`<span class="y">命中 ${hits.size} 个队列，每个队列各放一份（逻辑上互相独立）。</span>`);
+      hits.forEach(q => fly($("exch"), $("q_" + q), "", () => bump(q)));
+      log(`confirm：所有目标队列接受后，broker 回 <b>basic.ack</b>。`);
+      return;
+    }
+    log(`<span class="bad">一个队列都没命中。</span>`);
+    if (ae) {
+      log(`<span class="aec">交换机配了备用交换机：转给 AE，按 AE 的绑定再算一次 → fanout 收进 meter.unrouted.q。</span>`);
+      fly($("exch"), $("ae"), "", () => fly($("ae"), $("q_meter.unrouted.q"), "", () => bump("meter.unrouted.q")));
+      log(`AE 收下算"已路由"：${mand ? "虽然设了 mandatory，也<b>不会退回</b>。" : ""}confirm 回 <b>basic.ack</b>。`);
+      return;
+    }
+    if (mand) {
+      log(`<span class="bad">mandatory = true：broker 先发 basic.return（312 NO_ROUTE）把消息退回生产者，再发 basic.ack。</span>`);
+      fly($("exch"), $("pub"), "ret");
+      log(`退回的消息只在生产者内存里，生产者必须处理（记录、告警、重发），否则仍然会丢。`);
+    } else {
+      log(`<span class="bad">mandatory = false 且没有 AE：消息被静默丢弃（丢失点 ③）。</span>`);
+      fly($("exch"), null, "ret");
+      log(`但 confirm 照样回 <b>basic.ack</b>——生产者以为发成功了。`);
+    }
+  });
+}
+$("type").onchange = () => { presets.cur = presets[$("type").value].map(x => [...x]); renderBinds(); drawQueues();
+  $("rk").value = { direct: "reading", fanout: "anything", topic: "meter.m1.reading" }[$("type").value]; };
+$("addb").onclick = () => { presets.cur.push(["", "new.queue"]); renderBinds(); drawQueues(); };
+$("aeon").onchange = drawQueues;
+$("go").onclick = publish;
+$("clear").onclick = () => { for (const k in counts) delete counts[k]; drawQueues(); };
+presets.cur = presets.topic.map(x => [...x]);
+renderBinds(); drawQueues();
+</script>
+</body>
+</html>

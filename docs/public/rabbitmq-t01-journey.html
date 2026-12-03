@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RabbitMQ 专题 1：reading-1 的旅程</title>
+<style>
+  :root { --bg:#fafaf7; --fg:#1f2328; --muted:#6b7280; --card:#ffffff; --line:#d0d7de;
+          --ex:#2563eb; --q:#059669; --gw:#7c3aed; --rc:#d97706; --bad:#dc2626; --hl:#fef3c7; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#16181d; --fg:#e6e6e6; --muted:#9aa0a6; --card:#1f232a; --line:#3a3f47; --hl:#3b3216; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:20px; font:14px/1.6 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+         background:var(--bg); color:var(--fg); }
+  h1 { font-size:18px; margin:0 0 4px; }
+  .sub { color:var(--muted); margin-bottom:14px; }
+  .wrap { display:grid; grid-template-columns: 1fr 320px; gap:16px; max-width:1100px; }
+  @media (max-width: 900px) { .wrap { grid-template-columns: 1fr; } }
+  .stage { position:relative; height:330px; background:var(--card); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+  .node { position:absolute; border:2px solid; border-radius:8px; padding:6px 8px; background:var(--card); font-size:13px; text-align:center; }
+  .node b { display:block; }
+  .gw { left:16px; top:130px; width:110px; border-color:var(--gw); }
+  .ex { left:190px; top:120px; width:150px; border-color:var(--ex); }
+  .q  { left:400px; top:110px; width:170px; border-color:var(--q); }
+  .rc { left:630px; top:130px; width:120px; border-color:var(--rc); }
+  .db { left:640px; top:250px; width:100px; border-color:var(--line); border-style:dashed; }
+  .disk { left:410px; top:250px; width:150px; border-color:var(--line); border-style:dashed; color:var(--muted); }
+  .bind { position:absolute; left:250px; top:60px; width:260px; font-size:12px; color:var(--ex); text-align:center; }
+  .arrow { position:absolute; height:2px; background:var(--line); }
+  .counters { display:flex; gap:6px; justify-content:center; margin-top:4px; }
+  .cnt { font-size:12px; padding:1px 6px; border-radius:4px; background:var(--bg); border:1px solid var(--line); }
+  .msg { position:absolute; width:96px; padding:3px 4px; font-size:11px; text-align:center; border-radius:6px;
+         background:var(--hl); border:1px solid #d4a017; transition: left .8s ease, top .8s ease, opacity .5s; z-index:5; }
+  .msg.gone { opacity:0; }
+  .msg.bad { border-color:var(--bad); }
+  .panel { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; }
+  .panel h2 { font-size:14px; margin:0 0 6px; }
+  .desc { min-height:120px; }
+  .loss li { color:var(--muted); }
+  .loss li.on { color:var(--fg); background:var(--hl); font-weight:600; }
+  .ctrl { margin:12px 0; display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  button, select { font:inherit; padding:4px 10px; border-radius:6px; border:1px solid var(--line); background:var(--card); color:var(--fg); cursor:pointer; }
+  button:disabled { opacity:.4; cursor:default; }
+  .step { color:var(--muted); }
+  code { background:var(--bg); padding:0 4px; border-radius:4px; }
+</style>
+</head>
+<body>
+<h1>reading-1 的旅程：网关 → 交换机 → 队列 → receiver</h1>
+<div class="sub">RabbitMQ 专题 1 配套演示。逐步观察队列里 ready / unacked 的变化，以及每一步对应的丢失点。名称与数据均为虚构。</div>
+
+<div class="ctrl">
+  <label>场景：
+    <select id="scene">
+      <option value="normal">正常：写库成功后 ack</option>
+      <option value="typo">routing key 写错（raeding），未设 mandatory</option>
+      <option value="crash">receiver 在 ack 之前崩溃</option>
+    </select>
+  </label>
+  <button id="prev">上一步</button>
+  <button id="next">下一步</button>
+  <button id="play">自动播放</button>
+  <button id="reset">重置</button>
+  <span class="step" id="stepno"></span>
+</div>
+
+<div class="wrap">
+  <div class="stage" id="stage">
+    <div class="bind" id="bind">绑定表：meter ──(binding key = <code>reading</code>)──▶ meter.readings</div>
+    <div class="node gw"><b>网关</b>生产者<br><span style="font-size:11px">connection + channel</span></div>
+    <div class="node ex"><b>交换机 meter</b>只算去向，不存消息</div>
+    <div class="node q"><b>队列 meter.readings</b>
+      <div class="counters"><span class="cnt">ready <span id="ready">0</span></span><span class="cnt">unacked <span id="unacked">0</span></span></div>
+    </div>
+    <div class="node rc"><b>receiver</b>消费者<br><span style="font-size:11px" id="rcstate">已订阅（手动确认）</span></div>
+    <div class="node disk">磁盘 / 副本<br><span style="font-size:11px">专题 3、7</span></div>
+    <div class="node db">数据库</div>
+    <div class="msg" id="msg">reading-1<br><span id="msgtag">rk=reading</span></div>
+  </div>
+
+  <div class="panel">
+    <h2>这一步发生了什么</h2>
+    <div class="desc" id="desc"></div>
+    <h2>八个丢失点</h2>
+    <ol class="loss" id="loss">
+      <li>网关在消息发出前崩溃（专题 6）</li>
+      <li>消息在网络上，连接断了（专题 4）</li>
+      <li>交换机算不出任何队列（专题 2）</li>
+      <li>进了队列但没落盘，broker 崩溃（专题 3）</li>
+      <li>落了盘，但整台机器坏了（专题 7、8）</li>
+      <li>推给 receiver 后 receiver 崩溃（专题 5）</li>
+      <li>一直处理失败，超过投递上限被丢（专题 9）</li>
+      <li>积压被长度上限挤掉、或过期被丢（专题 9、11）</li>
+    </ol>
+  </div>
+</div>
+
+<script>
+const P = { gw:[24,175], ex:[215,170], q:[437,175], disk:[437,255], rc:[642,195], db:[642,290], drop:[215,300] };
+const scenes = {
+  normal: [
+    { pos:'gw', r:0, u:0, loss:[1], d:'拓扑已声明：交换机 <code>meter</code>、队列 <code>meter.readings</code>、一条绑定。网关拿到 reading-1，准备在自己的 channel 上发布，routing key = <code>reading</code>。消息还在网关进程里：此刻网关崩溃就是丢失点 ①。' },
+    { pos:'ex', r:0, u:0, loss:[2], d:'<code>basic.publish</code> 经 TCP 连接到达 broker。消息在网络上时连接断开，就是丢失点 ②——网关如何知道 broker 收好了，见专题 4（publisher confirm）。' },
+    { pos:'ex', r:0, u:0, loss:[3], d:'交换机拿消息的 routing key <code>reading</code> 和绑定表逐条比较：<code>reading</code> = <code>reading</code>，命中 <code>meter.readings</code>。交换机只算去向、不存消息；一条都没命中就是丢失点 ③。' },
+    { pos:'q', r:1, u:0, loss:[4], d:'消息进入队列，状态 <b>ready</b>（等着被推送）。这时 broker 崩溃会不会丢，取决于队列是否 durable、消息是否持久、有没有落盘（丢失点 ④，专题 3）。' },
+    { pos:'disk', r:1, u:0, loss:[5], d:'持久消息会写到磁盘（classic 队列）或复制到多个节点（quorum 队列）。只有一份磁盘时整台机器坏了仍会丢（丢失点 ⑤，专题 7、8）。' },
+    { pos:'rc', r:0, u:1, loss:[6], d:'broker 把消息推给 receiver（<code>basic.deliver</code>，delivery_tag = 1）。消息不删除，而是变成 <b>unacked</b>：它属于队列，暂时借给了 receiver 的 channel。若用自动确认，此刻 receiver 崩溃就直接丢（丢失点 ⑥）。' },
+    { pos:'db', r:0, u:1, loss:[7], d:'receiver 用上一条读数算增量并写库。写库一直失败、反复重投超过上限，就是丢失点 ⑦（专题 9）。' },
+    { pos:'rc', r:0, u:0, loss:[], gone:true, d:'写库成功后 receiver 在<b>同一个 channel</b> 上回 <code>basic.ack</code>（delivery_tag = 1），broker 删除这条消息。队列 ready 0 / unacked 0。全程结束。' },
+  ],
+  typo: [
+    { pos:'gw', r:0, u:0, loss:[1], tag:'rk=raeding', d:'网关把 routing key 写成了 <code>raeding</code>，没有设置 mandatory。' },
+    { pos:'ex', r:0, u:0, loss:[2], tag:'rk=raeding', d:'消息到达交换机 <code>meter</code>。' },
+    { pos:'ex', r:0, u:0, loss:[3], tag:'rk=raeding', bad:true, d:'绑定表里只有 <code>reading</code>：<code>raeding</code> ≠ <code>reading</code>，一个队列都没命中。' },
+    { pos:'drop', r:0, u:0, loss:[3], tag:'rk=raeding', bad:true, gone:true, d:'交换机不存消息，这条读数被<b>静默丢弃</b>。即使开了 publisher confirm，网关也照样收到 ack（专题 2 实验 1 实测）。补救：mandatory 退回、备用交换机兜底——专题 2。' },
+  ],
+  crash: [
+    { pos:'gw', r:0, u:0, loss:[], d:'与正常场景相同：网关发布 reading-1。' },
+    { pos:'q', r:1, u:0, loss:[], d:'交换机按绑定送进队列，状态 ready。' },
+    { pos:'rc', r:0, u:1, loss:[6], d:'推给 receiver，状态 unacked（delivery_tag = 1）。receiver 采用<b>手动确认</b>。' },
+    { pos:'rc', r:0, u:1, loss:[6], crash:true, d:'receiver 写库前进程崩溃，它的连接和 channel 随之关闭。' },
+    { pos:'q', r:1, u:0, loss:[], tag:'redelivered', d:'官方文档：channel 或连接关闭时，手里所有 unacked 的消息自动回到队列，再投递时 <code>redelivered = true</code>。消息没丢，但会被再处理一次——所以消费端要幂等（专题 5、6）。' },
+  ]
+};
+let scene = 'normal', i = 0, timer = null;
+const $ = id => document.getElementById(id);
+function render() {
+  const s = scenes[scene][i];
+  const [x, y] = P[s.pos];
+  const m = $('msg');
+  m.style.left = x + 'px'; m.style.top = y + 'px';
+  m.classList.toggle('gone', !!s.gone);
+  m.classList.toggle('bad', !!s.bad);
+  $('msgtag').textContent = s.tag || 'rk=reading';
+  $('ready').textContent = s.r; $('unacked').textContent = s.u;
+  $('desc').innerHTML = s.d;
+  $('rcstate').textContent = s.crash ? '已崩溃（连接关闭）' : '已订阅（手动确认）';
+  $('rcstate').style.color = s.crash ? 'var(--bad)' : '';
+  [...$('loss').children].forEach((li, k) => li.classList.toggle('on', s.loss.includes(k + 1)));
+  $('stepno').textContent = `第 ${i + 1} / ${scenes[scene].length} 步`;
+  $('prev').disabled = i === 0; $('next').disabled = i === scenes[scene].length - 1;
+}
+function stop() { clearInterval(timer); timer = null; $('play').textContent = '自动播放'; }
+$('next').onclick = () => { if (i < scenes[scene].length - 1) { i++; render(); } };
+$('prev').onclick = () => { if (i > 0) { i--; render(); } };
+$('reset').onclick = () => { stop(); i = 0; render(); };
+$('scene').onchange = e => { stop(); scene = e.target.value; i = 0; render(); };
+$('play').onclick = () => {
+  if (timer) return stop();
+  $('play').textContent = '暂停';
+  timer = setInterval(() => { if (i < scenes[scene].length - 1) { i++; render(); } else stop(); }, 2200);
+};
+render();
+</script>
+</body>
+</html>

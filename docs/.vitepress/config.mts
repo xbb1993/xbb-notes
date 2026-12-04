@@ -106,7 +106,9 @@ const rabbitmqSidebar = [
   { text: '学习总览', items: [{ text: '路线图与目录', link: '/rabbitmq/' }] },
   // 每完成一篇笔记，在这里用 group('rabbitmq', '模块名', ['slug', ...]) 追加一组；速览合集（专题 13～17）单独放一组 '速览合集'
   group('rabbitmq', '核心模块一 · 全景与路由', ['t01-overview', 't02-routing']),
-  group('rabbitmq', '核心模块二 · 不丢：三段可靠性与端到端', ['t03-persistence']),
+  group('rabbitmq', '核心模块二 · 不丢：三段可靠性与端到端', [
+    't03-persistence', 't04-publisher-confirms', 't05-consumer-ack', 't06-idempotency-outbox',
+  ]),
 ]
 
 export default defineConfig({

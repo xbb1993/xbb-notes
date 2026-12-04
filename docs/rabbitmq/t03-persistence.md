@@ -6,7 +6,7 @@
 > **读法**：先读第〇节"先看模型"，把角色、存储结构和结论看清楚，再读正文的推导和实测。
 > **版本**：基线 4.4.x；实验为**云端 4.4.1 实测**（pika 1.5.0）；源码依据为 4.4.1 源码包 `deps/rabbit/src`。
 > **说明**：本笔记公开发布，名称与数据均为虚构。
-
+> **修订（2026-12-04）**：初版写的"攒一批再 fsync、落盘后才回 confirm"是错的。4.x 的 classic 队列回 confirm 之前**不做 fsync**，只把消息写进文件、交给操作系统。本版已更正（1.9 节），并补上了消息"先在进程内存、再进文件、最后到磁盘"的三层过程和对应实验。
 
 ## 〇、先看模型（读正文之前）
 
@@ -29,8 +29,10 @@
 | **每队列索引**（`.qi` 文件） | 记录队列里每条消息在哪、是否已被确认 | broker 磁盘，每个队列一份 | broker 维护 |
 | **每队列消息存储**（`.qs` 文件） | 存**小消息**（小于 4096 B）的内容 | broker 磁盘，每个队列一份 | broker 维护 |
 | **共享消息存储**（`.sqs` 文件） | 存**大消息**的内容；多个队列共用，同一条消息只存一份 | broker 磁盘，每个 vhost 两份（持久 / 非持久） | broker 维护 |
-| **fsync** | 要求操作系统把缓存里的数据真正写到磁盘 | broker | broker 攒一批再做 |
-| **publisher confirm** | broker 告诉生产者"这条我收好了"；持久消息要等落盘后才发（专题 4 细讲） | broker → 生产者 | 生产者开启 |
+| **写缓冲** | 消息写进文件之前，先在 broker 进程内存里攒的一批 | broker 进程内存 | broker 维护；队列和共享存储各有自己的 |
+| **操作系统页缓存** | 程序调用 write 写文件后，数据先停在操作系统的内存里，稍后才由操作系统写到磁盘 | broker 所在机器的内核 | 操作系统维护 |
+| **fsync** | 程序要求操作系统立刻把某个文件在页缓存里的数据写到磁盘 | broker | classic 队列回 confirm 前**不做**；只在正常停止、压实文件时做 |
+| **publisher confirm** | broker 告诉生产者"这条我收好了"；持久消息要等写进文件之后才发（专题 4 细讲） | broker → 生产者 | 生产者开启 |
 
 ### 0.3 一张图：一条持久消息落在哪里
 
@@ -40,9 +42,11 @@
 
 | 问题 | 结论 | 正文 |
 |---|---|---|
-| broker 崩溃重启后，消息还在吗？ | 要同时满足：队列 durable + 消息 persistent + 崩溃前已经落盘 | 1.2～1.4、1.9 |
-| 消息存在哪？ | 小消息跟着队列存；大消息放 vhost 共享存储，多个队列只存一份 | 1.5～1.8 |
-| 什么时候算真正落盘？ | fsync 是攒批做的；生产者只有收到 confirm 才能确定这条已落盘 | 1.9 |
+| broker 崩溃重启后，消息还在吗？ | 要同时满足：队列 durable + 消息 persistent + 崩溃前已经写进文件 | 1.2～1.4、1.9 |
+| 消息存在哪？ | 小消息跟着队列存，fanout 到几个队列就存几份；大消息放 vhost 共享存储，只存一份 | 1.5～1.8 |
+| 消息一进来就在文件里吗？ | 不是。先在 broker 进程内存里攒一批，再写进文件；有消息等 confirm 时很快写，没人等时可能停一两秒 | 1.9 |
+| 收到 confirm 就一定在磁盘上了吗？ | 不是。classic 队列回 confirm 前只把消息写进文件（操作系统缓存），不做 fsync：broker 进程崩溃不丢，断电可能丢 | 1.9 |
+| 写盘能关、fsync 能开吗？ | 都不能。持久、非持久消息都会写文件；能配置的是消息是否持久、队列是否 durable、大小消息的分界 | 1.9 |
 | 消费完以后磁盘空间呢？ | 按段、按文件回收，会滞后；正在写的文件不回收 | 1.10 |
 
 ## 一、核心概念
@@ -94,7 +98,7 @@ reading-1 已经进了队列 `meter.readings`，还没被 receiver 取走。这�
 
 > **易错点**：pika 等客户端发布时如果不设 `delivery_mode`，消息就是非持久的。专题 2 实验用默认属性发的几条消息，在这次 `kill -9` 后全部消失。
 
-到这里能回答 1.1 的问题：**durable 队列 + persistent 消息**才能在 broker 重启后留下来。但"留下来"还有一个前提——消息在崩溃前**真的写进了磁盘**。这要先看消息存在哪里（1.5～1.8），再看什么时候写盘（1.9）。
+到这里能回答 1.1 的问题：**durable 队列 + persistent 消息**才能在 broker 重启后留下来。但"留下来"还有一个前提——消息在崩溃前**真的写进了文件**。这要先看消息存在哪里（1.5～1.8），再看它什么时候写进文件、什么时候才真正到磁盘（1.9）。
 
 ### 1.5 消息存在哪里：从朴素方案推出 classic 队列的存储结构
 
@@ -109,11 +113,13 @@ reading-1 已经进了队列 `meter.readings`，还没被 receiver 取走。这�
 **设计（classic 队列第 2 版存储，简称 CQv2）**：
 
 1. **补缺口 a：每个队列一份索引。** 按消息进入队列的顺序编号，每条消息在索引里占一个固定大小的条目，记录它在哪、是否已确认。源码 `rabbit_classic_queue_index_v2.erl`：文件头 64 字节，每条目 32 字节；索引按段（segment）分文件，扩展名 `.qi`。
-2. **小消息直接放在队列自己的存储里。** 小于阈值的消息写进每个队列自己的段文件（扩展名 `.qs`），段的编号和索引一一对应。阈值是 `queue_index_embed_msgs_below`，默认 **4096 字节**，**计算的是包含属性和消息头在内的大小**（官方文档）。
-3. **补缺口 b：大消息放进每个 vhost 共享的消息存储。** 大于等于阈值的消息写进共享存储，队列的索引里只记它的消息 ID。共享存储**按引用计数**：源码 `rabbit_msg_store.erl` 的设计说明写明，同一个消息 ID 被写多次时只存一份，删除同样次数后才真正移除。
+2. **小消息直接放在队列自己的存储里。** 小于阈值的消息写进每个队列自己的段文件（扩展名 `.qs`），段的编号和索引一一对应；索引条目里记的是这条消息在**本队列 `.qs` 里的位置**。阈值是 `queue_index_embed_msgs_below`，默认 **4096 字节**，**计算的是包含属性和消息头在内的大小**（官方文档），可以在 `rabbitmq.conf` 里修改。
+3. **补缺口 b：大消息放进每个 vhost 共享的消息存储。** 大于等于阈值的消息写进共享存储，队列的索引里只记它的**消息 ID**；消息在哪个文件、哪个位置，由共享存储自己的内存索引按 ID 查。共享存储**按引用计数**：源码 `rabbit_msg_store.erl` 的设计说明写明，同一个消息 ID 被写多次时只存一份，删除同样次数后才真正移除。
 4. **持久和非持久分两个共享存储。** 每个 vhost 有两个：`msg_store_persistent` 和 `msg_store_transient`。重启时非持久的那个直接清空。
 
 ![classic 队列在磁盘上的目录结构（云端 4.4.1 实测）](./images/t03-dirs.svg)
+
+> **易混淆**：这里说的"写进 `.qs`""写进共享存储"，指的是消息的**去处**——消息一到达，按大小就决定了它将来写进哪个文件。真正写进文件要先在 broker 进程内存里攒一批，见 1.9 节。
 
 > **易混淆（命名与含义不符）**：这些文件放在节点数据目录下一个名叫 `mnesia` 的目录里（如 `.../mnesia/rabbit@vm/msg_stores/...`）。但 4.4 的元数据已经不用 Mnesia 数据库了（专题 8），这个名字只是历史沿用。同级目录里还有 `quorum/`（quorum 队列的数据，专题 7）。
 
@@ -138,10 +144,20 @@ reading-1 已经进了队列 `meter.readings`，还没被 receiver 取走。这�
 | 3 | 1000 条 8 KB，经 fanout 进 3 个队列 | 共享存储按引用计数，一条只存一份 | 共享存储 **+8.37 MB，不是 +25 MB**；3 个队列各多一份索引 |
 | 4 | 1000 条 8 KB **非持久**消息进 durable 队列 | 非持久的大消息 → `msg_store_transient` | 临时共享存储 +7.34 MB。非持久消息也会写盘 |
 
-**为什么非持久消息也写盘？** 官方文档：持久和非持久消息一般都会写到磁盘，例外是队列或消息为非持久且低于内嵌阈值，或者队列很短、可以留在内存里。写盘是为了**腾出内存**，不是为了耐久——非持久存储在重启时直接清空（实测重启后 7.34 MB → 0）。
+**补充实测：小消息 fanout 存几份**（脚本 `t03b.py fanout`，1000 条持久消息经 fanout 进 3 个队列）：
+
+```
+1000 条 200 B 持久消息经 fanout 进 3 个队列：各队列 .qs 合计 +1.17 MB，共享存储 +0.00 MB（消息体合计 0.20 MB）
+1000 条 8000 B 持久消息经 fanout 进 3 个队列：各队列 .qs 合计 +0.00 MB，共享存储 +8.20 MB（消息体合计 8.00 MB）
+```
+
+- 200 B：3 个队列的 `.qs` 一共多了 1.17 MB，约等于每个队列各存一份（每条连同属性和条目头约 390 B）。
+- 8000 B：共享存储只多了约一份的量。
+
+**为什么非持久消息也写盘？** 官方文档：持久和非持久消息一般都会写到磁盘，例外是队列或消息为非持久且低于内嵌阈值，或者队列很短、可以留在内存里。写盘是为了**腾出内存**，不是为了耐久——非持久存储在重启时直接清空（实测重启后 7.34 MB → 0）。官方博客（2025-01）说得更直接：4.0 起，持久和非持久消息的存储方式相同，区别只在 broker 什么时候回 confirm（1.9 节）。
 
 > **错误理解**：非持久消息只在内存里，所以更省磁盘。
-> **正确理解**：积压时非持久消息同样会写盘，它省掉的是"重启后恢复"和"等 fsync 再确认"，不是磁盘空间。
+> **正确理解**：非持久消息同样会写盘，它省掉的是"重启后恢复"和"等写进文件再确认"，不是磁盘空间。
 
 ### 1.7 三个存储结构的四要素
 
@@ -171,31 +187,142 @@ reading-1 已经进了队列 `meter.readings`，还没被 receiver 取走。这�
 
 另外要记住：共享存储的"消息 ID → 位置"索引在内存里，积压的大消息越多，这份索引占的内存越多（专题 11）。
 
-### 1.9 什么时候真正写进磁盘：fsync 与 confirm
+### 1.9 消息什么时候写进文件、什么时候真正到磁盘
 
-写文件和"写进磁盘"不是一回事。应用调用 write 后，数据先在操作系统的页缓存里；只有调用 **fsync**（要求操作系统把这个文件的数据真正刷到磁盘）之后，掉电才不会丢。fsync 很慢，所以每条消息都 fsync 一次代价太高。
+**结论：一条消息要经过三层——broker 进程内存（写缓冲）→ 操作系统页缓存（写进了文件）→ 物理磁盘。classic 队列把持久消息推到第二层就回 confirm，不调用 fsync。所以它扛得住 broker 进程崩溃，扛不住断电。**
 
-**RabbitMQ 的做法：攒一批再 fsync。**
-- 官方文档（Publisher Confirms）：消息存储会在一个间隔（几百毫秒）后批量写盘，以减少 fsync 次数；队列空闲时也会写盘。所以在持续负载下，持久消息的确认延迟可能达到几百毫秒。
-- 源码：共享存储 `rabbit_msg_store.erl` 定义了 `SYNC_INTERVAL` = 200 毫秒；队列自己的存储 `rabbit_classic_queue_store_v2.erl` 的说明写明，它只在索引要求时才 sync，即在索引 sync 之前、且有尚未确认给生产者的消息时。
+**先分清"写文件"和"写到磁盘"**。程序调用 write 写文件，返回之后再读这个文件就能读到新数据——逻辑上它已经"在文件里"了；但字节可能还停在操作系统的内存里（页缓存），要等操作系统稍后写回，或者程序调用 **fsync** 强制写，才真正到达磁盘。页缓存不是程序存的第二份拷贝，而是操作系统给这个文件做的缓存，写回后两者一致。
 
-**这和 confirm 的关系**：官方文档写明，对于路由到 durable 队列的 persistent 消息，broker 在**写入磁盘之后**才给生产者发确认（publisher confirm，专题 4）。
+**从朴素方案推出 RabbitMQ 的做法**：
 
-![从发布到落盘、再到 confirm](./images/t03-fsync.svg)
+- 朴素方案：每条消息 write 一次、fsync 一次。最安全，但每条都要等磁盘，吞吐很低。
+- 改进一：先在进程内存里攒一批，再一次 write，减少系统调用。代价：还在内存里的那批，进程一崩就没了——所以持久消息必须等写进文件之后才能回 confirm。
+- 改进二：write 之后不 fsync，交给操作系统写回。代价：断电时可能丢掉页缓存里还没写回的部分。
 
-所以：**"durable 队列 + persistent 消息"只保证"写进磁盘之后"的消息能在重启后留下。** 发布后、fsync 前的那一小段时间里 broker 崩溃，消息仍然会丢。生产者不开 confirm，就无从知道哪些消息已经安全，也就不知道该重发哪些——这把丢失点 ④ 引向了专题 4。
+4.x 的 classic 队列两个改进都用了。
 
-**实测**（逐条发布、每条等确认，各 200 条 1 KB，空闲的 durable 队列）：
+![一条持久消息经过的三层，以及各层遇到故障的结果](./images/t03-fsync.svg)
+
+| 层 | 在哪 | 什么时候进入下一层 | broker 进程崩溃 | 断电 / 内核崩溃 |
+|---|---|---|---|---|
+| ① 写缓冲 | broker 进程内存 | 见下文"从 ① 到 ②" | 丢（持久消息此时还没回 confirm） | 丢 |
+| ② 页缓存 | 操作系统内存；已经在 `.qs` / `.sqs` 文件里 | 操作系统后台写回；classic 队列不主动 fsync | 不丢 | 可能丢 |
+| ③ 物理磁盘 | 磁盘 | — | 不丢 | 不丢 |
+
+**从 ① 到 ②：什么时候写进文件**（源码 `rabbit_amqqueue_process.erl`、`rabbit_variable_queue.erl`、`rabbit_classic_queue_store_v2.erl`、`rabbit_msg_store.erl`）：
+
+- **有消息在等 confirm**：队列设一个 200 毫秒的定时器，到点就把缓冲写进文件，再把这批消息的 confirm 发出去；队列空闲时立刻写。共享存储也是每 200 毫秒写一次。
+- **没有消息在等 confirm**（生产者没开 confirm）：队列不设定时器，只有写缓冲攒到上限（队列自己的存储约 500 KB，共享存储 1 MB），或者队列空闲下来进入休眠时才写。
+- **正常停止**（`rabbitmqctl stop`、正常停服务）：先把缓冲写进文件，队列自己的 `.qi` / `.qs` 还会 fsync，然后才退出。
+
+实测（脚本 `t03b.py buffer`：发 50 条 200 B 持久消息，每隔一段时间看队列目录里的文件大小）：
+
+```
+不开 confirm，发 50 条 200 B 持久消息后，队列目录里的文件大小：
+    0.05s: .qi 64 B / .qs 0 B
+    0.3s: .qi 64 B / .qs 0 B
+    1s: .qi 64 B / .qs 0 B
+    3s: .qi 1664 B / .qs 19564 B
+    10s: .qi 1664 B / .qs 19564 B
+开 confirm（每条等 ack），发 50 条 200 B 持久消息后，队列目录里的文件大小：
+    0.05s: .qi 1664 B / .qs 19564 B
+    0.3s: .qi 1664 B / .qs 19564 B
+    1s: .qi 1664 B / .qs 19564 B
+    3s: .qi 1664 B / .qs 19564 B
+    10s: .qi 1664 B / .qs 19564 B
+```
+
+- 开 confirm：发完 0.05 秒时文件已经写好。`.qi` 从 64 B（只有文件头）涨到 1664 B，正好 64 + 50 × 32；`.qs` 是 50 条消息的内容。
+- 不开 confirm：1 秒时文件还是空的，3 秒时才写进去——消息在 broker 进程内存里待了 1～3 秒。官方博客说消息在写缓冲里最多停留约 200 毫秒，这对"有消息等 confirm"的情况成立；没人等 confirm 时实测更久。
+
+**从 ② 到 ③：classic 队列不调用 fsync**。证据有三个：
+
+- 源码 `rabbit_msg_store.erl` 的注释：共享存储不再 fsync，只把数据写给操作系统，与 CQv2 一致；`rabbit_classic_queue_store_v2.erl` 的"sync"也只是把缓冲写进文件，真正调用 fsync 的只有正常停止时的终止处理。
+- 官方博客"How Are The Messages Stored? Not in Memory!"（2025-01-17）：classic 队列只在少数情况下（例如正常关闭）调用 fsync，回 publisher confirm 之前不 fsync；因此，即使是已经收到 confirm 的持久消息，服务器崩溃（指断电这类）时理论上仍可能丢；需要更强保证时用 quorum 队列。
+- 实测（脚本 `t03b.py sync`：用 strace 跟踪 broker 进程的系统调用，各发 200 条持久消息、每条等 confirm）：
+
+```
+classic 队列，200 条 200 B 持久消息逐条等 confirm：fsync 1 次，fdatasync 4 次
+    pwrite64   200 次  …/queues/2ZDVZD6WQJ7AM504RYH1O8B4B/0.qi
+    pwrite64   200 次  …/queues/2ZDVZD6WQJ7AM504RYH1O8B4B/0.qs
+    writev       2 次  …/queues/2ZDVZD6WQJ7AM504RYH1O8B4B/.queue_name
+    fdatasync    2 次  …/coordination/rabbit@vm/0000000000000007.wal
+    fdatasync    2 次  …/log/rabbitmq/rabbit@vm.log
+    pwrite64     1 次  …/coordination/rabbit@vm/meta.dets
+classic 队列，200 条 8000 B 持久消息逐条等 confirm：fsync 0 次，fdatasync 4 次
+    writev     200 次  …/628WB79CIFDYO9LJI6DKMI09L/msg_store_persistent/103.sqs
+    pwrite64   200 次  …/queues/2ZDVZD6WQJ7AM504RYH1O8B4B/0.qi
+    ……
+ quorum 队列，200 条 200 B 持久消息逐条等 confirm：fsync 10 次，fdatasync 215 次
+    fdatasync  208 次  …/quorum/rabbit@vm/0000000000000007.wal
+    ……
+```
+
+- classic 队列：每条消息都写了 `.qi` 和 `.qs`（或 `.sqs`），但这些文件上**一次 fsync 也没有**。出现的几次 fsync / fdatasync 都在元数据库（`coordination/`，声明、删除队列时写的）和日志文件上，与消息无关。
+- quorum 队列：200 条消息对应 208 次 fdatasync（fdatasync 是只刷数据、不刷文件属性的 fsync），每次回 confirm 之前都强制落盘（专题 7）。
+
+操作系统什么时候把页缓存写回磁盘？由内核参数决定。云端机器上 `vm.dirty_expire_centisecs = 3000`、`vm.dirty_writeback_centisecs = 500`：脏数据最多停留约 30 秒，后台每 5 秒检查一次。
+
+**这和 confirm 的关系**：
+
+| 消息 | broker 什么时候回 confirm | 回 confirm 时消息在哪一层 |
+|---|---|---|
+| persistent，进 durable classic 队列 | 写进文件之后 | ② 页缓存 |
+| transient | 进入写缓冲就回 | ① 进程内存 |
+| persistent，进 quorum 队列 | 多数副本 fdatasync 之后 | ③ 物理磁盘（专题 7） |
+
+官方 Confirms 文档说持久消息要"写到磁盘"才确认，这里的"写到磁盘"指写进文件，不包含 fsync。
+
+**三种故障各丢什么**（脚本 `t03b.py crash` 与 `t03b.py graceful`，50 条 200 B 持久消息）：
+
+```
+不开 confirm 发 50 条持久消息，0.05s 后 kill -9 broker；kill 前队列显示 50 条
+    重启后队列里剩 0 条
+不开 confirm 发 50 条持久消息，3s 后 kill -9 broker；kill 前队列显示 50 条
+    重启后队列里剩 50 条
+开 confirm、50 条都收到 ack，0.05s 后 kill -9 broker；kill 前队列显示 50 条
+    重启后队列里剩 50 条
+不开 confirm 发 50 条持久消息，0.05s 后正常停止 broker（rabbitmqctl stop）；停止前队列显示 50 条
+    重启后队列里剩 50 条
+```
+
+- 第 1 组：消息还在写缓冲里就被 kill，全丢。而 kill 前队列显示 50 条——**队列的消息数把写缓冲里的也算进去了，不代表已经在文件里**。
+- 第 2 组：等了 3 秒，已经写进文件，kill 后全在。
+- 第 3 组：收到 ack 的消息已经写进文件，kill 后全在。
+- 第 4 组：正常停止会先把写缓冲写进文件，不丢。
+
+| 故障 | 未确认的持久消息（在 ①） | 已确认的持久消息（在 ② 或 ③） | 非持久消息 |
+|---|---|---|---|
+| broker 进程崩溃（kill -9、内存不足被系统杀掉） | 丢；开了 confirm 的生产者会重发 | 不丢 | 丢（重启就清空） |
+| 正常停止 broker、正常重启机器 | 不丢 | 不丢 | 丢（重启就清空） |
+| 断电、内核崩溃 | 丢 | 最近写进文件、还没被写回磁盘的可能丢；生产者已经收到 ack，发现不了 | 丢 |
+
+正常重启机器时，系统会先正常停止 RabbitMQ 服务（前提是它能在服务的停止时限内停完），所以和正常停止一样。
+
+**能配置的和不能配置的**：
+
+| 方面 | 4.x classic 队列 | 能否配置 |
+|---|---|---|
+| 写不写文件 | 一定写。官方博客：classic 队列已经不能配置成把消息存在内存里；持久、非持久消息的存储方式相同 | 不能关 |
+| 回 confirm 前是否 fsync | 不做 | 没有配置项；要扛断电用 quorum 队列 |
+| 回 confirm 的时机 | 持久：写进文件后；非持久：进写缓冲后 | 由生产者的 `delivery_mode` 决定 |
+| 重启后是否保留 | durable 队列里的持久消息保留，其余清空 | 由队列 durable 和消息 persistent 决定 |
+| 小消息、大消息的分界 | 默认 4096 B（含属性） | `rabbitmq.conf` 的 `queue_index_embed_msgs_below` |
+
+**逐条等确认的延迟**（各 200 条 1 KB，空闲的 durable 队列）：
 
 ```
 持久消息: 平均 0.37 ms/条
 临时消息: 平均 0.17 ms/条
 ```
 
-说明：逐条等待时队列始终"空闲"，所以每条都很快写盘并确认，不会等满 200 毫秒；持久消息比非持久多出的部分就是写盘和 fsync。**局限**：云端磁盘的 fsync 很快，这个数字不能外推到普通机械盘或云盘；持续高负载下的确认延迟和吞吐，在专题 4 实测。
+持久消息多出的部分是"写进文件后才回 confirm"，其中没有 fsync，所以这个延迟受磁盘快慢的影响不大；quorum 队列要等 fdatasync，才会明显受磁盘影响（专题 7）。持续高负载下的确认延迟在专题 4 实测。
 
-> **错误理解**：消息设成 persistent 就会立即写盘，broker 什么时候崩溃都不会丢。
-> **正确理解**：写盘是批量的；只有生产者收到 confirm 的消息才确定已经落盘。
+> **错误理解**：消息设成 persistent、放在 durable 队列、收到了 confirm，就万无一失了。
+> **正确理解**：这只保证 broker **进程**崩溃不丢。classic 队列回 confirm 时消息还在操作系统缓存里，断电、内核崩溃仍可能丢；要扛这类故障，用 quorum 队列（专题 7）。
+
+> **错误理解**：队列里显示有 50 条，说明这 50 条已经在磁盘上了。
+> **正确理解**：消息数包含还在写缓冲里的消息。没开 confirm 时，它们可能在 broker 进程内存里停留一两秒。
 
 ### 1.10 消费之后，磁盘空间怎么回收
 
@@ -229,6 +356,7 @@ reading-1 已经进了队列 `meter.readings`，还没被 receiver 取走。这�
 
 ### 1.12 局限与适用边界
 
+- classic 队列**回 confirm 前不 fsync**：断电、内核崩溃时，已经确认过的持久消息也可能丢（1.9）。
 - classic 队列**只有一份数据**，放在一个节点的磁盘上。磁盘坏了、机器整个没了，持久化也救不了（丢失点 ⑤），要靠 quorum 队列的多副本（专题 7）。官方文档也写明 classic 队列不复制，数据安全与高可用场景推荐 quorum 队列和 stream。
 - classic 队列不支持毒消息处理和 at-least-once 死信（专题 9）。
 - 持久化的代价是磁盘 IO 和确认延迟；对"丢了也没关系"的消息（如实时状态、心跳）可以用非持久消息。
@@ -241,6 +369,8 @@ reading-1 已经进了队列 `meter.readings`，还没被 receiver 取走。这�
 | 共享存储文件格式 | 4.4 起新文件用 `.sqs`；旧的 `.rdq` 仍可读、不会自动重写；**有了 `.sqs` 文件的节点不能降级到 4.3 及更早版本** | `.rdq` |
 | lazy 模式 | 设置被忽略（3.12 起），行为本来就接近 lazy | 同左（3.12 起已忽略） |
 | 非持久、非独占 classic 队列 | 4.3 起默认禁止 | 允许 |
+| 回 confirm 前是否 fsync | 不做：共享存储源码注释写明"不再 fsync"，队列自己的存储也只在正常停止时 fsync（实测确认） | 改为不 fsync 的起始版本未核实；官方 2015 年的博客（credit flow 一文的脚注）还写着"每 200 毫秒调用一次 fsync" |
+| 持久与非持久消息的存储 | 4.0 起存储方式相同，区别只在回 confirm 的时机（官方博客 2025-01） | 3.12 起 classic 队列不再尽量放内存 |
 | quorum 队列的存储 | 见专题 7 | 见专题 7 |
 
 ## 二、易混淆 / 易错点
@@ -249,7 +379,11 @@ reading-1 已经进了队列 `meter.readings`，还没被 receiver 取走。这�
 |---|---|
 | 队列 durable 了，里面的消息就会保留 | 还要求消息 persistent；transient 消息重启后被丢弃（实测 1000 → 0） |
 | 不设 delivery_mode 默认就是持久 | 默认非持久（专题 2 的消息在重启后全部消失） |
-| persistent 消息会立即写盘 | 批量 fsync；收到 confirm 才确定已落盘 |
+| 消息一进来就写进 `.qs` / `.sqs` | 一进来只决定去哪个文件；先在 broker 进程内存里攒一批，再写进文件 |
+| 收到 confirm 的持久消息已经在磁盘上 | classic 队列只保证写进了文件（操作系统缓存），没有 fsync；broker 进程崩溃不丢，断电可能丢 |
+| 队列显示有 N 条，说明 N 条都已写进文件 | 消息数包含写缓冲里的；没开 confirm 时可能还在内存里待一两秒（实测 kill 后 50 → 0） |
+| 正常重启 broker 会丢内存里的消息 | 正常停止会先把写缓冲写进文件，不丢；只有崩溃才丢 |
+| 可以配置成不写盘，或者打开 fsync | 4.x classic 队列都不能；要扛断电用 quorum 队列 |
 | 非持久消息只在内存里 | 积压时也写盘（写进 transient 存储），只是重启后清空 |
 | 每条消息都单独存一份 | 小消息每个队列各存一份；大消息在共享存储按引用计数只存一份（实测 3 个队列只多 8.37 MB） |
 | 4096 B 的阈值只算消息体 | 包含属性和消息头 |
@@ -278,15 +412,20 @@ q.all / meter.readings / q.copy2 / meter.unrouted.q	true	0   ← 专题 2 用默
 ```
 
 5. 清空大消息后共享存储不缩小（1.10 节）。
+6. strace 跟踪：classic 队列回 confirm 前对 `.qi` / `.qs` / `.sqs` 没有一次 fsync；quorum 队列 200 条消息 208 次 fdatasync（1.9 节）。
+7. 小消息 fanout 进 3 个队列存 3 份，大消息只存 1 份（1.6 节）。
+8. 写缓冲：不开 confirm 时消息在进程内存里停留 1～3 秒，开 confirm 时立即写进文件（1.9 节）。
+9. 写缓冲里的消息：`kill -9` 丢、正常停止不丢；收到 ack 的消息 `kill -9` 不丢（1.9 节）。
 
 ### 3.2 出问题时看哪里
 
 | 现象 | 先看什么 | 可能原因 |
 |---|---|---|
-| 重启后某个队列的消息少了或没了 | `rabbitmqctl list_queues name durable messages messages_persistent`；生产者代码里的 `delivery_mode` | 消息不是 persistent；或崩溃时还没 fsync（生产者没开 confirm，无从得知） |
+| 重启后某个队列的消息少了或没了 | `rabbitmqctl list_queues name durable messages messages_persistent`；生产者代码里的 `delivery_mode`；broker 是崩溃还是正常停止 | 消息不是 persistent；或崩溃时还在写缓冲里（生产者没开 confirm，无从得知） |
+| 机器断电后，classic 队列少了**已经确认过**的消息 | 队列类型 | classic 队列回 confirm 前不 fsync，页缓存里的数据丢了；关键数据改用 quorum 队列 |
 | 重启后队列不见了 | 队列是否 durable / exclusive | 非 durable 或独占队列（3.13 上） |
 | 消息都消费完了，磁盘占用不降 | 节点数据目录 `msg_stores/vhosts/*/msg_store_persistent/` 下的文件数和大小 | 当前文件不回收；压实是惰性的；要等文件写满切换 |
-| 持久消息的确认延迟到几百毫秒 | 发布速率；磁盘 IO 延迟 | 持续负载下的批量 fsync（官方文档说明的正常现象），磁盘慢会更明显（专题 4、11） |
+| 持久消息的确认延迟到几百毫秒 | 发布速率；broker 是否持续饱和 | 持续负载下排队 + 攒批写文件（官方文档说明的正常现象，专题 4 实测、专题 11） |
 | 内存不高但磁盘涨得快 | `list_queues name messages message_bytes_persistent message_bytes_ram` | 积压被写到了磁盘（classic 队列默认行为） |
 | 降级到 4.3 失败 | 共享存储里是否有 `.sqs` 文件 | 4.4 新格式不能降级 |
 
@@ -320,7 +459,17 @@ docker kill --signal=KILL rmq && docker start rmq   # 相当于 kill -9 后重�
 python3 t03.py after       # 看剩下什么、清空后磁盘是否回收
 ```
 
-脚本：<a href="/xbb-notes/rabbitmq/t03.py" target="_blank">t03.py</a>（会删除同名测试队列）。本地 Docker 下的数据目录路径依据官方镜像的默认布局，未在本地实测；路径不对时用 `docker exec rmq rabbitmq-diagnostics status` 查看数据目录。
+补充实验（1.6、1.9 节）：
+
+```bash
+python3 t03b.py fanout     # 小消息、大消息 fanout 进 3 个队列各存几份（需要 RMQDATA）
+python3 t03b.py buffer     # 开 / 不开 confirm 时，文件什么时候被写入（需要 RMQDATA）
+python3 t03b.py sync       # strace 统计 fsync 次数：需要在 broker 所在的 Linux 主机上有 strace 和 ptrace 权限
+python3 t03b.py crash      # kill -9 对比：脚本按云端解压版重启 broker，本地 Docker 需改成 docker kill / docker start
+python3 t03b.py graceful   # 正常停止对比：同上，本地改成 docker restart
+```
+
+脚本：<a href="/xbb-notes/rabbitmq/t03.py" target="_blank">t03.py</a>、<a href="/xbb-notes/rabbitmq/t03b.py" target="_blank">t03b.py</a>（会删除同名测试队列）。`t03b.py` 的 sync、crash、graceful 三项只在云端验证过，本地未实测。本地 Docker 下的数据目录路径依据官方镜像的默认布局，未在本地实测；路径不对时用 `docker exec rmq rabbitmq-diagnostics status` 查看数据目录。
 
 ## 四、与其他章节的关联
 
@@ -328,13 +477,13 @@ python3 t03.py after       # 看剩下什么、清空后磁盘是否回收
 |---|---|
 | 专题 1 导读 | 八个丢失点里的 ④；"存进磁盘"这项能力在本篇落地 |
 | 专题 2 路由 | 一条消息进多个队列：逻辑上各一份，物理上大消息共享存储只存一份 |
-| 专题 4 publisher confirm | 持久消息落盘后才 confirm；批量 fsync 带来的确认延迟与吞吐取舍 |
+| 专题 4 publisher confirm | 持久消息写进文件后才 confirm（不 fsync）；攒批写文件带来的确认延迟与吞吐取舍 |
 | 专题 5 消费确认 | 消费者确认之后索引才标记已确认、空间才可能回收 |
-| 专题 7 quorum 队列 | classic 只有一份数据（丢失点 ⑤）；quorum 队列的日志存储与这里对比 |
+| 专题 7 quorum 队列 | classic 只有一份数据（丢失点 ⑤）、回 confirm 前不 fsync；quorum 队列多数副本 fdatasync 后才确认 |
 | 专题 11 积压 | 积压时消息在磁盘、共享存储的内存索引随消息数增长、磁盘回收滞后 |
-| 已学 Redis | AOF 的 `appendfsync everysec` 与这里的批量 fsync 是同一类取舍：吞吐换取一个丢数据窗口 |
+| 已学 Redis | AOF 也是三层：命令先进 AOF 缓冲区（进程内存）→ write 进 AOF 文件 → 按 `appendfsync` 决定何时 fsync。classic 队列相当于 `appendfsync no`（由操作系统决定何时落盘），quorum 队列相当于 `always` |
 | 已学 InfluxDB | WAL 先追加、再批量刷盘；TSM 文件靠压实回收空间——和共享存储的"空洞 + 压实"是同一思路 |
-| 已学 MQTT | QoS 1 的 PUBACK 不代表 broker 已落盘；这里的 confirm 明确等到落盘后才发 |
+| 已学 MQTT | QoS 1 的 PUBACK 不代表 broker 已落盘；classic 队列的 confirm 对持久消息会等到写进文件，但同样不保证已经在物理磁盘上 |
 
 ## 五、复习 checklist
 
@@ -345,10 +494,14 @@ python3 t03.py after       # 看剩下什么、清空后磁盘是否回收
 - [ ] 知道 4096 B 阈值的含义（含属性），以及大、小消息分别存在哪
 - [ ] 能解释为什么 fanout 3 个队列的大消息只多占一份磁盘
 - [ ] 知道非持久消息也会写盘，以及原因
-- [ ] 能说出 fsync 批量进行（共享存储 200 ms）、confirm 在落盘之后发出
-- [ ] 能解释"durable + persistent 但不开 confirm"仍然可能丢
+- [ ] 能说出一条消息经过的三层（写缓冲、页缓存、物理磁盘），以及 classic 队列在哪一层回 confirm
+- [ ] 能说出写缓冲什么时候写进文件（有消息等 confirm、没人等、正常停止三种情况）
+- [ ] 能说出 broker 进程崩溃、正常停止、断电三种情况下各丢什么
+- [ ] 能解释"durable + persistent 但不开 confirm"仍然可能丢，以及开了 confirm 也扛不住断电
+- [ ] 知道写文件不能关、fsync 不能开，能配置的只有哪几项
+- [ ] 能说出小消息、大消息 fanout 到多个队列时各存几份，索引里各记什么
 - [ ] 能说出共享存储的空间回收规则，以及为什么实测清空后磁盘没变小
 - [ ] 能说出 classic 队列持久化的局限（单副本）
 - [ ] 知道 4.4 的 `.sqs` 格式与不能降级
 
-> 依据：官方文档（4.4）Queues、Classic Queues、Persistence Configuration、Lazy Queues、Consumer Acknowledgements and Publisher Confirms；源码（4.4.1）`deps/rabbit/src/rabbit_msg_store.erl`、`rabbit_classic_queue_store_v2.erl`、`rabbit_classic_queue_index_v2.erl`、`deps/rabbit/Makefile`；官方博客"RabbitMQ 3.13: Classic Queues Changes"（2024-01-11）与 3.13.0 发布公告；其余为云端 4.4.1 实测。
+> 依据：官方文档（4.4）Queues、Classic Queues、Persistence Configuration、Lazy Queues、Consumer Acknowledgements and Publisher Confirms；官方博客"How Are The Messages Stored? Not in Memory!"（2025-01-17）、"RabbitMQ 3.13: Classic Queues Changes"（2024-01-11）与 3.13.0 发布公告；源码（4.4.1）`deps/rabbit/src/rabbit_msg_store.erl`、`rabbit_classic_queue_store_v2.erl`、`rabbit_classic_queue_index_v2.erl`、`rabbit_variable_queue.erl`、`rabbit_amqqueue_process.erl`、`deps/rabbit/Makefile`、`deps/ra/src/ra_log_wal.erl`；其余为云端 4.4.1 实测（含 strace 跟踪）。

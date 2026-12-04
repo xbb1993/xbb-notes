@@ -42,7 +42,7 @@
 
 | # | 专题 | 级别 | 侧重 | 状态 |
 |---|---|---|---|---|
-| 3 | [Broker 端持久化：消息在队列里怎么存](./t03-persistence) | ★ | 原理 | 🟨 |
+| 3 | [Broker 端持久化：消息在队列里怎么存](./t03-persistence) | ★ | 原理 | ✅ |
 | 4 | [生产端可靠：publisher confirm、事务与重发](./t04-publisher-confirms) | ★ | 原理 | 🟨 |
 | 5 | [消费端可靠：ack、prefetch、重新投递与顺序](./t05-consumer-ack) | ★ | 原理 | 🟨 |
 | 6 | [端到端：至少一次、幂等与 outbox](./t06-idempotency-outbox) | ★ | 设计 | 🟨 |

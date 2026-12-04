@@ -36,20 +36,7 @@
 
 ### 0.3 一张图
 
-```
- 生产者（网关）                    broker（RabbitMQ 服务端）                         消费者（receiver）
-                         ┌──────────────────────────────────────────────────┐
- publish(                │  交换机 meter = 一张路由表                          │
-   交换机名 = "meter",  ───▶│   ┌─────────────┬────────────────┐              │
-   routing key = "reading",│   │ binding key │ 队列            │ ← 每行是一条绑定│
-   消息)                  │   ├─────────────┼────────────────┤              │
-                         │   │ reading     │ meter.readings │──▶ 队列 meter.readings ──▶ receiver 订阅、取消息
-                         │   │ reading     │ meter.alerts   │──▶ 队列 meter.alerts   ──▶ 告警服务
-                         │   │ alarm       │ meter.alarms   │              │
-                         │   └─────────────┴────────────────┘              │
-                         │  用 routing key 过滤 binding key，命中哪些行就进哪些队列 │
-                         └──────────────────────────────────────────────────┘
-```
+![本篇模型：生产者、broker 里的交换机（路由表）与队列、消费者](./images/t02-model.svg)
 
 ### 0.4 一条消息的完整流程（大白话）
 
@@ -170,9 +157,9 @@ SELECT queue FROM meter WHERE binding_key = 'reading';   -- → meter.readings, 
 
 从最小的情况开始——**一个交换机 `meter`、一条绑定**：
 
-```
-meter ──(binding key = "reading")──▶ meter.readings
-```
+| 交换机 | binding key | 队列 |
+|---|---|---|
+| `meter` | `reading` | `meter.readings` |
 
 最简单的规则是"routing key 与 binding key **完全相等**才命中"：
 
@@ -228,10 +215,10 @@ meter ──(binding key = "reading")──▶ meter.readings
 
 **正确的办法（仍用 direct）**：告警服务建自己的队列，再加一条 binding key 为 `reading` 的绑定。
 
-```
-meter (direct) ──reading──▶ meter.readings
-               ──reading──▶ meter.alerts
-```
+| 交换机 `meter`（direct）的绑定 | binding key | 队列 |
+|---|---|---|
+| 第 1 行 | `reading` | `meter.readings` |
+| 第 2 行 | `reading` | `meter.alerts` |
 
 | 输入 | 规则 | 输出 |
 |---|---|---|
@@ -272,12 +259,11 @@ meter (direct) ──reading──▶ meter.readings
 
 从一条绑定开始逐条加（实验 6 实测）：
 
-```
-meter.topic (topic)
-  ├─ meter.#           ──▶ q.all
-  ├─ meter.*.reading   ──▶ q.reading
-  └─ meter.m1.*        ──▶ q.m1
-```
+| 交换机 `meter.topic`（topic）的绑定 | binding key | 队列 |
+|---|---|---|
+| 第 1 行 | `meter.#` | `q.all` |
+| 第 2 行 | `meter.*.reading` | `q.reading` |
+| 第 3 行 | `meter.m1.*` | `q.m1` |
 
 | 输入 routing key | 逐条比较 | 输出（实测） |
 |---|---|---|
@@ -473,24 +459,7 @@ publisher confirm 是 broker 告诉生产者"这条消息我处理完了"的机�
 
 ### 1.18 串联图：一条消息的路由决策
 
-```
- 生产者 basic.publish(exchange, routing key, mandatory?)
-        │
-        ▼
- 交换机按自己的类型逐条比较绑定（发布那一刻的绑定表）
-   direct: 键完全相等 │ fanout: 不比较 │ topic: 分段 + * / # │ headers: 比较消息 headers
-        │
-        ├── 命中 ≥1 个队列 ──▶ 每个队列各一份（逻辑上独立）──▶ confirm 开启时，等各队列都接受后发 ack（专题 4）
-        │
-        └── 命中 0 个
-              │
-              ├── 配了备用交换机？──是──▶ 按备用交换机的绑定再算一次（可沿备用链继续）
-              │                              ├── 命中 ──▶ 进 AE 队列（对 mandatory 算"已路由"）
-              │                              └── 仍未命中 ──▶ 往下走
-              │
-              ├── mandatory = true ──▶ basic.return（312 NO_ROUTE）──▶ 然后 basic.ack
-              └── mandatory = false ──▶ 静默丢弃 ──▶ 照样 basic.ack   ← 丢失点 ③
-```
+![一条消息的路由决策](./images/t02-route.svg)
 
 交互演示：<a href="/xbb-notes/rabbitmq-t02-routing.html" target="_blank">交换机路由模拟器（可切换 direct / fanout / topic、改 routing key、开关 mandatory 与备用交换机）</a>
 
@@ -601,17 +570,7 @@ routing key 'meter'                  -> ['q.all(meter.#)']
 
 ### 3.2 "消息发了，下游没收到"的排查顺序
 
-```
-1. 生产者收到 confirm 了吗？
-   └─ 没收到 → 问题在网络或 broker（专题 4）
-2. 收到了 → 消息进队列了吗？（list_queues 看消息数 / 管理界面看队列的入队速率）
-   └─ 没进 → 不可路由：
-        a. list_exchanges 确认交换机名字、类型
-        b. list_bindings 看有没有能匹配这个 routing key 的绑定（注意 * 与 # 的区别、大小写、段数）
-        c. 有 AE 的话，看 AE 队列里有没有这条
-        d. 生产者开了 mandatory 的话，看退回处理的日志
-3. 进了队列 → 消费端的问题（专题 5）
-```
+![消息发了、下游没收到的排查顺序](./images/t02-debug.svg)
 
 常用命令：
 

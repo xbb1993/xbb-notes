@@ -1,5 +1,6 @@
-"""专题 1 演示：一条电表读数从网关到 receiver 的完整旅程（RabbitMQ 4.4.1 + pika）。
-所有名称与数据均为虚构。"""
+"""拓扑与投递状态演示（RabbitMQ 4.4.1 + pika）：声明交换机、队列、绑定，发布一条电表读数并手动确认，
+途中用 rabbitmqctl 列出交换机、绑定、队列状态、连接、channel、消费者。
+专题 2 用其中的交换机/绑定列表说明默认交换机；专题 5 用其中的队列状态说明投递与确认。所有名称与数据均为虚构。"""
 import json, subprocess, time, os, shlex
 import pika
 

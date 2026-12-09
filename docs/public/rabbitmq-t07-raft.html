@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RabbitMQ 专题 7：quorum 队列里的 Raft——日志复制、多数派确认与选举</title>
+<style>
+  :root { --bg:#fafaf7; --fg:#1f2328; --muted:#6b7280; --card:#ffffff; --line:#d0d7de;
+          --ok:#059669; --ok-bg:#ecfdf5; --warn:#d97706; --warn-bg:#fffbeb; --blue:#2563eb; --blue-bg:#eff6ff;
+          --bad:#dc2626; --bad-bg:#fef2f2; --purple:#7c3aed; --purple-bg:#f5f3ff; --hl:#fde68a; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#16181d; --fg:#e6e6e6; --muted:#9aa0a6; --card:#1f232a; --line:#3a3f47;
+            --ok-bg:#0f2a22; --warn-bg:#2d2310; --blue-bg:#142036; --bad-bg:#3a1515; --purple-bg:#241a3a; --hl:#5a4a12; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:20px; font:14px/1.6 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+         background:var(--bg); color:var(--fg); }
+  h1 { font-size:18px; margin:0 0 4px; }
+  .sub { color:var(--muted); margin-bottom:12px; }
+  .ctrl { margin:10px 0 14px; display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  button, select { font:inherit; padding:4px 10px; border-radius:6px; border:1px solid var(--line); background:var(--card); color:var(--fg); cursor:pointer; }
+  button:disabled { opacity:.4; cursor:default; }
+  .stepno { color:var(--muted); }
+  .wrap { display:grid; grid-template-columns: minmax(0, 1fr) 340px; gap:16px; max-width:1160px; }
+  @media (max-width: 960px) { .wrap { grid-template-columns: 1fr; } }
+  .card { background:var(--card); border:2px solid var(--line); border-radius:10px; padding:10px 12px; }
+  .card h3 { margin:0; font-size:14px; display:flex; justify-content:space-between; gap:6px; align-items:center; }
+  .prod { border-color:var(--purple); margin-bottom:12px; }
+  .nodes { display:grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap:12px; }
+  @media (max-width: 640px) { .nodes { grid-template-columns: 1fr; } }
+  .node.leader { border-color:var(--ok); }
+  .node.candidate { border-color:var(--warn); }
+  .node.down { border-color:var(--bad); background:var(--bad-bg); opacity:.75; }
+  .role { font-size:12px; padding:0 8px; border-radius:10px; border:1.5px solid var(--line); white-space:nowrap; }
+  .role.leader { border-color:var(--ok); color:var(--ok); }
+  .role.candidate { border-color:var(--warn); color:var(--warn); }
+  .role.down { border-color:var(--bad); color:var(--bad); }
+  .meta { font-size:12px; color:var(--muted); margin:2px 0 6px; }
+  .log { display:flex; flex-direction:column; gap:5px; min-height:120px; }
+  .e { padding:3px 8px; border-radius:6px; border:1.5px solid var(--line); font-size:13px; transition: background .4s; }
+  .e small { color:var(--muted); font-size:11px; margin-left:4px; }
+  .e.c { border-color:var(--ok); background:var(--ok-bg); }
+  .e.w { border-color:var(--warn); border-style:dashed; }
+  .e.x { border-color:var(--bad); color:var(--bad); text-decoration:line-through; }
+  .e.new { background:var(--hl); }
+  .net { margin-top:12px; background:var(--card); border:1px dashed var(--line); border-radius:10px; padding:8px 12px; min-height:46px; }
+  .net .lab, .prod .lab { font-size:12px; color:var(--muted); }
+  .m { display:inline-block; margin:3px 6px 0 0; padding:1px 8px; border-radius:6px; border:1.5px solid var(--blue); background:var(--blue-bg); font-size:13px; }
+  .m.reply { border-color:var(--ok); background:var(--ok-bg); }
+  .m.vote { border-color:var(--warn); background:var(--warn-bg); }
+  .m.lost { border-color:var(--bad); background:var(--bad-bg); text-decoration:line-through; }
+  .pchips span { display:inline-block; margin:3px 6px 0 0; padding:1px 8px; border-radius:6px; border:1.5px solid var(--line); font-size:13px; }
+  .pchips .wait { border-color:var(--warn); }
+  .pchips .ack { border-color:var(--ok); background:var(--ok-bg); }
+  .panel { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; }
+  .panel h2 { font-size:14px; margin:0 0 6px; }
+  .desc { min-height:170px; }
+  .legend { margin-top:10px; font-size:12px; color:var(--muted); line-height:1.9; }
+  .legend .e { display:inline-block; padding:0 6px; font-size:12px; }
+  code { background:var(--bg); padding:0 4px; border-radius:4px; }
+</style>
+</head>
+<body>
+<h1>quorum 队列里的 Raft：日志复制、多数派确认、leader 宕机后的选举</h1>
+<div class="sub">RabbitMQ 专题 7 配套演示。队列 <code>meter.readings.qq</code> 有 3 个成员（节点 r1、r2、r3）。m1、m2… 是电表 m1 的读数消息；名称与数据均为虚构。</div>
+
+<div class="ctrl">
+  <label>场景：
+    <select id="scene">
+      <option value="write">① 正常写入：复制日志，多数派写好才 confirm</option>
+      <option value="elect">② leader 宕机：选举，已确认的不丢，未确认的可能被覆盖</option>
+      <option value="minority">③ 只剩少数派：凑不齐多数，发布只能等</option>
+    </select>
+  </label>
+  <button id="prev">上一步</button>
+  <button id="next">下一步</button>
+  <button id="play">自动播放</button>
+  <button id="reset">重置</button>
+  <span class="stepno" id="stepno"></span>
+</div>
+
+<div class="wrap">
+  <div>
+    <div class="card prod">
+      <h3>生产者（网关，我们的业务服务）<span class="role" id="pconn"></span></h3>
+      <div class="lab">已发布、等待 confirm / 已收到 confirm</div>
+      <div class="pchips" id="pmsgs"></div>
+    </div>
+    <div class="nodes" id="nodes"></div>
+    <div class="net"><div class="lab">正在传的消息（节点之间，以及经 r2 进出生产者的）</div><div id="net"></div></div>
+  </div>
+  <div class="panel">
+    <h2>这一步发生了什么</h2>
+    <div class="desc" id="desc"></div>
+    <div class="legend">
+      <span class="e c">#2 入队 m1</span> 已提交（多数派写盘）<br>
+      <span class="e w">#2 入队 m1</span> 已写进本成员的日志，尚未提交<br>
+      <span class="e x">#4 入队 m2</span> 未提交的日志项被新 leader 覆盖<br>
+      日志项后的小字是写入它时的任期。
+    </div>
+  </div>
+</div>
+
+<script>
+// 每一步是一个完整状态。日志项：[序号, 内容, 任期, 标记]；标记 'x' 表示被覆盖。提交与否由该成员的 commit 决定。
+const N = (role, term, log, commit, extra = {}) => Object.assign({role, term, log, commit}, extra);
+const noop1 = [1, '空操作（成为 leader 时写入）', 1];
+const scenes = {
+  write: { conn: '连在 r2', steps: [
+    { nodes: { r1: N('leader', 1, [noop1], 1), r2: N('follower', 1, [noop1], 1), r3: N('follower', 1, [noop1], 1) },
+      prod: [], net: [],
+      desc: '任期 1，r1 是 leader。三个成员的日志里都只有 #1（leader 上任时写的空操作），都已提交。生产者的连接在 r2 上——<b>连在哪个节点无所谓</b>，r2 会把发布转给 leader。' },
+    { nodes: { r1: N('leader', 1, [noop1, [2, '入队 m1', 1]], 1), r2: N('follower', 1, [noop1], 1), r3: N('follower', 1, [noop1], 1) },
+      prod: [['m1', 'wait']], net: [['生产者 → r2 → r1：发布 m1（r2 转给 leader）', 'vote'], ['r1 → r2：复制 #2'], ['r1 → r3：复制 #2']],
+      desc: '生产者发布 m1。leader r1 把它追加为日志项 #2，写进本节点的 WAL 并 fdatasync；<b>同时</b>把 #2 发给两个 follower。此时 #2 只在 r1 上，还没提交，生产者在等 confirm。' },
+    { nodes: { r1: N('leader', 1, [noop1, [2, '入队 m1', 1]], 1), r2: N('follower', 1, [noop1, [2, '入队 m1', 1]], 1), r3: N('follower', 1, [noop1], 1) },
+      prod: [['m1', 'wait']], net: [['r2 → r1：已写到 #2', 'reply'], ['r1 → r3：复制 #2（还在路上）']],
+      desc: 'r2 写盘后回复"已写到 #2"。r3 比较慢，还没收到。' },
+    { nodes: { r1: N('leader', 1, [noop1, [2, '入队 m1', 1]], 2), r2: N('follower', 1, [noop1, [2, '入队 m1', 1]], 1), r3: N('follower', 1, [noop1], 1) },
+      prod: [['m1', 'ack']], net: [['r1 → r2 → 生产者：confirm m1', 'reply'], ['r1 → r3：复制 #2（还在路上）']],
+      desc: 'r1 数一数：自己 + r2 = 3 个里的 2 个，是<b>多数派</b>。于是把提交位置推进到 #2，执行它（m1 进入"待投递"），并给生产者发 confirm。<b>不等最慢的 r3</b>。' },
+    { nodes: { r1: N('leader', 1, [noop1, [2, '入队 m1', 1]], 2), r2: N('follower', 1, [noop1, [2, '入队 m1', 1]], 2), r3: N('follower', 1, [noop1, [2, '入队 m1', 1]], 2) },
+      prod: [['m1', 'ack']], net: [['r3 → r1：已写到 #2（晚到，不影响）', 'reply']],
+      desc: 'r3 也写好了。follower 从 leader 下一次发来的复制消息里得知"已提交到 #2"，各自执行 #2，三个成员得到同样的队列内容。' },
+    { nodes: { r1: N('leader', 1, [noop1, [2, '入队 m1', 1], [3, '确认 m1', 1]], 3), r2: N('follower', 1, [noop1, [2, '入队 m1', 1], [3, '确认 m1', 1]], 3), r3: N('follower', 1, [noop1, [2, '入队 m1', 1], [3, '确认 m1', 1]], 2) },
+      prod: [['m1', 'ack']], net: [],
+      desc: 'receiver 处理完 m1 回 ack。<b>ack 也是一条日志项</b>（#3 确认 m1），走同样的复制和多数派提交。提交后，m1 从队列状态里删除；但 #2 这条日志还在磁盘上，要等快照 + 压实才回收（笔记 1.5 节）。' },
+  ]},
+  elect: { conn: '连在 r2', steps: [
+    { nodes: { r1: N('leader', 1, [noop1, [2, '入队 m1', 1], [3, '确认 m1', 1], [4, '入队 m2', 1]], 3), r2: N('follower', 1, [noop1, [2, '入队 m1', 1], [3, '确认 m1', 1]], 3), r3: N('follower', 1, [noop1, [2, '入队 m1', 1], [3, '确认 m1', 1]], 3) },
+      prod: [['m1', 'ack'], ['m2', 'wait']], net: [['r1 → r2、r3：复制 #4（还没发出去）']],
+      desc: '接着场景 ①：#1～#3 已在三个成员上提交。生产者又发布了 m2，leader r1 刚把它写成 #4，还没来得及复制出去。' },
+    { nodes: { r1: N('down', 1, [noop1, [2, '入队 m1', 1], [3, '确认 m1', 1], [4, '入队 m2', 1]], 3), r2: N('follower', 1, [noop1, [2, '入队 m1', 1], [3, '确认 m1', 1]], 3), r3: N('follower', 1, [noop1, [2, '入队 m1', 1], [3, '确认 m1', 1]], 3) },
+      prod: [['m1', 'ack'], ['m2', 'wait']], net: [['复制 #4', 'lost']],
+      desc: 'r1 所在节点宕机（kill -9）。#4 只在 r1 的磁盘上，<b>没有提交</b>，生产者也没收到 m2 的 confirm。' },
+    { nodes: { r1: N('down', 1, [noop1, [2, '入队 m1', 1], [3, '确认 m1', 1], [4, '入队 m2', 1]], 3), r2: N('candidate', 2, [noop1, [2, '入队 m1', 1], [3, '确认 m1', 1]], 3, {vote: 'r2'}), r3: N('follower', 1, [noop1, [2, '入队 m1', 1], [3, '确认 m1', 1]], 3) },
+      prod: [['m1', 'ack'], ['m2', 'wait']], net: [['r2 → r3：请投票给我（任期 2，我的最后一项是 #3，任期 1）', 'vote']],
+      desc: 'r2 一段时间没收到 leader 的消息，判定 leader 没了：把<b>任期加 1 变成 2</b>，先投自己一票，再向 r3 要票，并带上"我日志的最后一项是 #3（任期 1）"。' },
+    { nodes: { r1: N('down', 1, [noop1, [2, '入队 m1', 1], [3, '确认 m1', 1], [4, '入队 m2', 1]], 3), r2: N('leader', 2, [noop1, [2, '入队 m1', 1], [3, '确认 m1', 1], [4, '空操作（任期 2 上任）', 2]], 4), r3: N('follower', 2, [noop1, [2, '入队 m1', 1], [3, '确认 m1', 1], [4, '空操作（任期 2 上任）', 2]], 4) },
+      prod: [['m1', 'ack'], ['m2', 'wait']], net: [['r3 → r2：同意（任期 2 里我只投这一次）', 'vote']],
+      desc: 'r3 检查：r2 的日志不比我的旧 → 投票，并把自己的任期也记成 2。r2 拿到 2/3 票，当选任期 2 的 leader，写一条空操作 #4 并复制提交。<b>已提交的 #1～#3 都在 r2 上</b>——这正是"多数派重叠"保证的。实验里 kill -9 后约 0.5 s 恢复确认。' },
+    { nodes: { r1: N('down', 1, [noop1, [2, '入队 m1', 1], [3, '确认 m1', 1], [4, '入队 m2', 1]], 3), r2: N('leader', 2, [noop1, [2, '入队 m1', 1], [3, '确认 m1', 1], [4, '空操作（任期 2 上任）', 2], [5, '入队 m2', 2]], 5), r3: N('follower', 2, [noop1, [2, '入队 m1', 1], [3, '确认 m1', 1], [4, '空操作（任期 2 上任）', 2], [5, '入队 m2', 2]], 5) },
+      prod: [['m1', 'ack'], ['m2', 'ack']], net: [],
+      desc: 'm2 的 confirm 一直没来，生产者按专题 4 的做法<b>重发 m2</b>，这次被新 leader 写成 #5，复制到 r3、提交、confirm。如果当初 #4 其实已经复制到了某个 follower，m2 就会在队列里出现两次——这是重复的来源之一（专题 6）。' },
+    { nodes: { r1: N('follower', 2, [noop1, [2, '入队 m1', 1], [3, '确认 m1', 1], [4, '入队 m2', 1, 'x'], [4, '空操作（任期 2 上任）', 2], [5, '入队 m2', 2]], 5), r2: N('leader', 2, [noop1, [2, '入队 m1', 1], [3, '确认 m1', 1], [4, '空操作（任期 2 上任）', 2], [5, '入队 m2', 2]], 5), r3: N('follower', 2, [noop1, [2, '入队 m1', 1], [3, '确认 m1', 1], [4, '空操作（任期 2 上任）', 2], [5, '入队 m2', 2]], 5) },
+      prod: [['m1', 'ack'], ['m2', 'ack']], net: [['r2 → r1：复制 #4、#5（任期 2）']],
+      desc: 'r1 重启，看到任期 2 的 leader，以 follower 身份回来。它的 #4（任期 1）和 leader 的 #4（任期 2）冲突：<b>未提交的日志项被删掉，换成 leader 的</b>，再补上 #5。已提交的日志项永远不会被这样覆盖。实验里 r1 回来后三个成员的日志都到同一位置、任期 2。' },
+  ]},
+  minority: { conn: '连在 r1', steps: [
+    { nodes: { r1: N('leader', 1, [noop1, [2, '入队 m1', 1]], 2), r2: N('follower', 1, [noop1, [2, '入队 m1', 1]], 2), r3: N('follower', 1, [noop1, [2, '入队 m1', 1]], 2) },
+      prod: [['m1', 'ack']], net: [],
+      desc: '三个成员都正常，m1 已提交并确认。生产者连在 r1 上。' },
+    { nodes: { r1: N('leader', 1, [noop1, [2, '入队 m1', 1]], 2), r2: N('down', 1, [noop1, [2, '入队 m1', 1]], 2), r3: N('down', 1, [noop1, [2, '入队 m1', 1]], 2) },
+      prod: [['m1', 'ack']], net: [],
+      desc: 'r2、r3 所在节点都宕机，只剩 r1：3 个成员里的 1 个，<b>不够多数</b>。' },
+    { nodes: { r1: N('leader', 1, [noop1, [2, '入队 m1', 1], [3, '入队 m2', 1]], 2), r2: N('down', 1, [noop1, [2, '入队 m1', 1]], 2), r3: N('down', 1, [noop1, [2, '入队 m1', 1]], 2) },
+      prod: [['m1', 'ack'], ['m2', 'wait']], net: [['复制 #3 → r2', 'lost'], ['复制 #3 → r3', 'lost']],
+      desc: '生产者发布 m2。r1 写成 #3，但复制不出去，凑不齐 2/3，<b>不能提交，也就没有 confirm</b>。实验里既没有 ack 也没有 nack，生产者只能等——所以 confirm 必须有超时（专题 4）。' },
+    { nodes: { r1: N('leader', 1, [noop1, [2, '入队 m1', 1], [3, '入队 m2', 1]], 3), r2: N('follower', 1, [noop1, [2, '入队 m1', 1], [3, '入队 m2', 1]], 3), r3: N('down', 1, [noop1, [2, '入队 m1', 1]], 2) },
+      prod: [['m1', 'ack'], ['m2', 'ack']], net: [['r2 → r1：已写到 #3', 'reply']],
+      desc: 'r2 重启回来，补上 #3：又是 2/3，#3 提交，m2 收到 confirm。实验：r2 在第 15 s 重启，那条消息在发布后 18.02 s 收到 ack——没丢，只是晚到。（实际实现里，节点回来后可能先重新选举一次，任期会变；结论相同：写到多数派之后才确认。）' },
+  ]},
+};
+let scene = 'write', i = 0, timer = null, prev = null;
+const $ = id => document.getElementById(id);
+const roleName = { leader: 'leader', follower: 'follower', candidate: 'candidate（候选人）', down: '宕机' };
+function entryKey(e) { return e[0] + '|' + e[1] + '|' + e[2]; }
+function render() {
+  const sc = scenes[scene], s = sc.steps[i];
+  $('pconn').textContent = sc.conn;
+  $('pmsgs').innerHTML = (s.prod.length ? s.prod : []).map(([m, st]) => `<span class="${st}">${m}：${st === 'ack' ? '已 confirm' : '等待 confirm'}</span>`).join('') || '<span>（还没发布）</span>';
+  $('nodes').innerHTML = ['r1', 'r2', 'r3'].map(k => {
+    const n = s.nodes[k], pn = prev && prev.nodes[k];
+    const old = new Set(pn ? pn.log.map(e => entryKey(e) + (e[0] <= pn.commit ? 'c' : 'w') + (e[3] || '')) : []);
+    const log = n.log.map(e => {
+      const cls = e[3] === 'x' ? 'x' : (e[0] <= n.commit ? 'c' : 'w');
+      const isNew = prev && !old.has(entryKey(e) + cls + (e[3] || ''));
+      return `<div class="e ${cls}${isNew ? ' new' : ''}">#${e[0]} ${e[1]}<small>任期 ${e[2]}</small></div>`;
+    }).join('');
+    return `<div class="card node ${n.role}"><h3>节点 ${k}<span class="role ${n.role}">${roleName[n.role]}</span></h3>
+      <div class="meta">当前任期 ${n.term}${n.vote ? ' · 已投票给 ' + n.vote : ''} · 已提交到 #${n.commit}</div>
+      <div class="log">${log}</div></div>`;
+  }).join('');
+  $('net').innerHTML = s.net.map(([t, c]) => `<span class="m ${c || ''}">${t}</span>`).join('') || '<span class="lab">（无）</span>';
+  $('desc').innerHTML = s.desc;
+  $('stepno').textContent = `第 ${i + 1} / ${sc.steps.length} 步`;
+  $('prev').disabled = i === 0; $('next').disabled = i === sc.steps.length - 1;
+  prev = s;
+}
+function go(k) { i = k; render(); }
+function stop() { clearInterval(timer); timer = null; $('play').textContent = '自动播放'; }
+$('next').onclick = () => { if (i < scenes[scene].steps.length - 1) go(i + 1); };
+$('prev').onclick = () => { if (i > 0) { prev = null; go(i - 1); } };
+$('reset').onclick = () => { stop(); prev = null; go(0); };
+$('scene').onchange = e => { stop(); scene = e.target.value; prev = null; go(0); };
+$('play').onclick = () => {
+  if (timer) return stop();
+  $('play').textContent = '暂停';
+  timer = setInterval(() => { if (i < scenes[scene].steps.length - 1) go(i + 1); else stop(); }, 3200);
+};
+render();
+</script>
+</body>
+</html>

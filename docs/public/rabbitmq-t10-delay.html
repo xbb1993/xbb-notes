@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RabbitMQ 专题 10：延迟队列的队头阻塞 vs 档位队列 vs 原生延迟</title>
+<style>
+  :root { --bg:#fafaf7; --fg:#1f2328; --muted:#6b7280; --card:#ffffff; --line:#d0d7de;
+          --ok:#059669; --ok-bg:#ecfdf5; --warn:#d97706; --warn-bg:#fffbeb; --bad:#dc2626; --bad-bg:#fef2f2;
+          --blue:#2563eb; --blue-bg:#eff6ff; --purple:#7c3aed; --purple-bg:#f5f3ff; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#16181d; --fg:#e6e6e6; --muted:#9aa0a6; --card:#1f232a; --line:#3a3f47;
+            --ok-bg:#0f2a22; --warn-bg:#2d2310; --bad-bg:#3a1515; --blue-bg:#142036; --purple-bg:#241a3a; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:20px; font:14px/1.6 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; background:var(--bg); color:var(--fg); }
+  h1 { font-size:18px; margin:0 0 4px; }
+  .sub { color:var(--muted); margin-bottom:12px; max-width:1100px; }
+  .ctrl { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin:8px 0 16px; }
+  button { font:inherit; padding:4px 12px; border-radius:6px; border:1px solid var(--line); background:var(--card); color:var(--fg); cursor:pointer; }
+  input[type=range] { width:320px; }
+  .clock { font-size:20px; font-weight:600; min-width:90px; }
+  .grid { display:grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap:14px; max-width:1160px; }
+  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+  .panel { background:var(--card); border:2px solid var(--line); border-radius:10px; padding:12px; }
+  .panel.bad { border-color:var(--bad); } .panel.mid { border-color:var(--warn); } .panel.good { border-color:var(--ok); }
+  .panel h2 { font-size:14px; margin:0 0 4px; }
+  .hint { font-size:12px; color:var(--muted); min-height:36px; }
+  .qname { font-size:12px; color:var(--muted); margin:8px 0 4px; }
+  .queue { display:flex; gap:6px; min-height:58px; padding:6px; border:1.5px dashed var(--line); border-radius:8px; flex-wrap:wrap; }
+  .m { padding:4px 8px; border-radius:6px; border:1.5px solid var(--purple); background:var(--purple-bg); font-size:13px; min-width:92px; }
+  .m small { display:block; color:var(--muted); font-size:11px; }
+  .m.expired { border-color:var(--bad); background:var(--bad-bg); }
+  .m.ready { border-color:var(--ok); background:var(--ok-bg); }
+  .target { min-height:60px; padding:6px; border:1.5px solid var(--line); border-radius:8px; }
+  .arr { display:inline-block; margin:2px 6px 2px 0; padding:2px 8px; border-radius:6px; font-size:13px; border:1.5px solid var(--ok); background:var(--ok-bg); }
+  .arr.late { border-color:var(--bad); background:var(--bad-bg); }
+  .verdict { margin-top:8px; font-size:13px; min-height:40px; }
+  .note { margin-top:16px; max-width:1160px; color:var(--muted); font-size:13px; }
+  code { background:var(--bg); padding:0 4px; border-radius:4px; }
+</style>
+</head>
+<body>
+<h1>延迟消息的三种做法：同样的 A（延迟 5 秒）和 B（延迟 1 秒）</h1>
+<div class="sub">RabbitMQ 专题 10 配套演示。先发 A、再发 B，看它们分别在什么时刻被投递。时间与实验一致（云端 4.4.1 实测：单个 TTL 延迟队列里 A、B 都在 5.00 秒到达；档位队列 B 1.00 秒、A 5.01 秒；原生延迟 B 1.00 秒、A 5.00 秒）。名称与数据均为虚构。</div>
+<div class="ctrl">
+  <button id="play">播放</button>
+  <button id="reset">重置</button>
+  <input type="range" id="slider" min="0" max="6" step="0.05" value="0">
+  <span class="clock" id="clock">0.00 s</span>
+</div>
+<div class="grid">
+  <div class="panel bad">
+    <h2>① 一个延迟队列，每条消息自带 TTL</h2>
+    <div class="hint">TTL 到期后死信到目标队列。但 broker 只在消息到达<b>队头</b>时检查它是否过期。</div>
+    <div class="qname">延迟队列（左边是队头）</div><div class="queue" id="q1"></div>
+    <div class="qname">目标队列：到达记录</div><div class="target" id="t1"></div>
+    <div class="verdict" id="v1"></div>
+  </div>
+  <div class="panel mid">
+    <h2>② 按档位分队列，每个队列一个固定 TTL</h2>
+    <div class="hint">A 进 5 秒档，B 进 1 秒档。同一队列里先进的先到期，队头永远最早到期。</div>
+    <div class="qname">5 秒档队列</div><div class="queue" id="q2a"></div>
+    <div class="qname">1 秒档队列</div><div class="queue" id="q2b"></div>
+    <div class="qname">目标队列：到达记录</div><div class="target" id="t2"></div>
+    <div class="verdict" id="v2"></div>
+  </div>
+  <div class="panel good">
+    <h2>③ 4.4 quorum 队列原生延迟</h2>
+    <div class="hint">消息头 <code>x-opt-delivery-time</code> = 到期时刻。消息已在队列里（计入长度），到期才可投递。</div>
+    <div class="qname">quorum 队列</div><div class="queue" id="q3"></div>
+    <div class="qname">消费者：收到记录</div><div class="target" id="t3"></div>
+    <div class="verdict" id="v3"></div>
+  </div>
+</div>
+<div class="note">要点：方案 ① 的问题不在 TTL 算错，而在"只看队头"——B 的 TTL 1 秒就到了，却要等前面的 A 离开。方案 ② 用"一个队列只放一种延迟"绕开它，代价是只能用预设档位。方案 ③ 由 quorum 队列按每条消息的到期时刻投递；发到 classic 队列时这个头会被忽略、立即投递。</div>
+<script>
+const msgs = [{n:'A', d:5}, {n:'B', d:1}];
+let t = 0, playing = false, last = 0;
+const $ = id => document.getElementById(id);
+function chip(m, cls, sub) { return `<div class="m ${cls}">${m.n}（延迟 ${m.d} s）<small>${sub}</small></div>`; }
+function render() {
+  $('clock').textContent = t.toFixed(2) + ' s';
+  $('slider').value = t;
+  // ① 单个 TTL 队列：A 在队头，5 秒离开；B 1 秒过期但被挡到 5 秒
+  const out1 = t >= 5;
+  $('q1').innerHTML = out1 ? '<span class="hint">（空）</span>' :
+    chip(msgs[0], '', `剩余 TTL ${(5 - t).toFixed(1)} s`) +
+    chip(msgs[1], t >= 1 ? 'expired' : '', t >= 1 ? '已过期，被 A 挡着' : `剩余 TTL ${(1 - t).toFixed(1)} s`);
+  $('t1').innerHTML = out1 ? '<span class="arr">5.00 s：A</span><span class="arr late">5.00 s：B（晚 4 秒）</span>' : '';
+  $('v1').innerHTML = t >= 1 && !out1 ? '<b style="color:var(--bad)">B 已经到期，却出不来：队头阻塞</b>' : (out1 ? 'A 离开队头后，broker 才检查到 B 早已过期，一起送出。' : '');
+  // ② 档位队列
+  $('q2a').innerHTML = t >= 5 ? '<span class="hint">（空）</span>' : chip(msgs[0], '', `剩余 ${(5 - t).toFixed(1)} s`);
+  $('q2b').innerHTML = t >= 1 ? '<span class="hint">（空）</span>' : chip(msgs[1], '', `剩余 ${(1 - t).toFixed(1)} s`);
+  $('t2').innerHTML = (t >= 1 ? '<span class="arr">1.00 s：B</span>' : '') + (t >= 5 ? '<span class="arr">5.01 s：A</span>' : '');
+  $('v2').innerHTML = t >= 5 ? '各自准时。但想要 3 秒、7 秒这样的延迟，就得再建档位。' : '';
+  // ③ 原生延迟
+  const left = msgs.filter(m => t < m.d);
+  $('q3').innerHTML = left.length ? left.map(m => chip(m, '', `到期还有 ${(m.d - t).toFixed(1)} s，不可投递`)).join('') : '<span class="hint">（空）</span>';
+  $('t3').innerHTML = (t >= 1 ? '<span class="arr">1.00 s：B</span>' : '') + (t >= 5 ? '<span class="arr">5.00 s：A</span>' : '');
+  $('v3').innerHTML = t >= 1 && t < 5 ? 'B 先到期先投递，不受排在前面的 A 影响。' : (t >= 5 ? '任意延迟都准时；消息在等待期间已复制到多数派。' : '');
+}
+function tick(now) {
+  if (!playing) return;
+  if (last) t = Math.min(6, t + (now - last) / 1000);
+  last = now;
+  render();
+  if (t >= 6) { playing = false; $('play').textContent = '播放'; return; }
+  requestAnimationFrame(tick);
+}
+$('play').onclick = () => {
+  playing = !playing; $('play').textContent = playing ? '暂停' : '播放';
+  if (playing) { if (t >= 6) t = 0; last = 0; requestAnimationFrame(tick); }
+};
+$('reset').onclick = () => { playing = false; $('play').textContent = '播放'; t = 0; render(); };
+$('slider').oninput = e => { playing = false; $('play').textContent = '播放'; t = parseFloat(e.target.value); render(); };
+render();
+</script>
+</body>
+</html>

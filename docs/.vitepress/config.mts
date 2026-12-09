@@ -109,6 +109,9 @@ const rabbitmqSidebar = [
   group('rabbitmq', '核心模块二 · 不丢：三段可靠性与端到端', [
     't03-persistence', 't04-publisher-confirms', 't05-consumer-ack', 't06-idempotency-outbox',
   ]),
+  group('rabbitmq', '核心模块三 · 复制与故障', ['t07-quorum-queues', 't08-cluster-failover']),
+  group('rabbitmq', '核心模块四 · 失败、延迟与积压', ['t09-dead-letter-retry', 't10-delayed-messages', 't11-flow-control-backlog']),
+  group('rabbitmq', '速览合集', ['t15-deploy-ops', 't16-monitoring-tools']),
 ]
 
 export default defineConfig({

@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RabbitMQ 专题 11：credit flow 额度如何一环环传回发布者</title>
+<style>
+  :root { --bg:#fafaf7; --fg:#1f2328; --muted:#6b7280; --card:#ffffff; --line:#d0d7de;
+          --ok:#059669; --ok-bg:#ecfdf5; --warn:#d97706; --warn-bg:#fffbeb; --bad:#dc2626; --bad-bg:#fef2f2;
+          --blue:#2563eb; --blue-bg:#eff6ff; --purple:#7c3aed; --purple-bg:#f5f3ff; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#16181d; --fg:#e6e6e6; --muted:#9aa0a6; --card:#1f232a; --line:#3a3f47;
+            --ok-bg:#0f2a22; --warn-bg:#2d2310; --bad-bg:#3a1515; --blue-bg:#142036; --purple-bg:#241a3a; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:20px; font:14px/1.6 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; background:var(--bg); color:var(--fg); }
+  h1 { font-size:18px; margin:0 0 4px; }
+  .sub { color:var(--muted); margin-bottom:10px; max-width:760px; }
+  .ctrl { display:flex; flex-wrap:wrap; gap:10px 16px; align-items:center; margin:8px 0 14px; max-width:760px; }
+  .ctrl label { display:flex; align-items:center; gap:6px; }
+  button { font:inherit; padding:4px 12px; border-radius:6px; border:1px solid var(--line); background:var(--card); color:var(--fg); cursor:pointer; }
+  input[type=range] { width:150px; }
+  .clock { font-weight:600; min-width:110px; }
+  .col { max-width:760px; display:flex; flex-direction:column; gap:0; }
+  .stage { background:var(--card); border:2px solid var(--line); border-radius:10px; padding:8px 12px; }
+  .stage.blocked { border-color:var(--bad); background:var(--bad-bg); }
+  .stage.pub { border-color:var(--purple); background:var(--purple-bg); }
+  .row { display:flex; align-items:center; gap:10px; }
+  .name { font-weight:600; min-width:150px; }
+  .role { color:var(--muted); font-size:12px; flex:1; }
+  .st { font-size:12px; font-weight:600; padding:1px 8px; border-radius:10px; border:1.5px solid var(--ok); color:var(--ok); white-space:nowrap; }
+  .st.bad { border-color:var(--bad); color:var(--bad); }
+  .bar { position:relative; height:14px; border-radius:7px; background:var(--bg); border:1px solid var(--line); flex:1; overflow:hidden; }
+  .bar > i { position:absolute; left:0; top:0; bottom:0; background:var(--blue); }
+  .bar.inbox > i { background:var(--warn); }
+  .bar.credit > i { background:var(--ok); }
+  .bar.debt > i { background:var(--purple); }
+  .num { font-variant-numeric: tabular-nums; min-width:92px; text-align:right; font-size:13px; }
+  .link { margin:0 0 0 28px; padding:6px 12px; border-left:3px dashed var(--line); font-size:13px; }
+  .link .row { margin:2px 0; }
+  .link .lab { min-width:150px; color:var(--muted); }
+  .arrow { color:var(--muted); font-size:12px; }
+  .note { margin-top:14px; max-width:760px; color:var(--muted); font-size:13px; }
+  .log { max-width:760px; margin-top:10px; font-size:13px; min-height:44px; }
+  .log b { color:var(--bad); }
+  code { background:var(--bg); padding:0 4px; border-radius:4px; }
+</style>
+</head>
+<body>
+<h1>credit flow：额度如何一环环传回发布者</h1>
+<div class="sub">RabbitMQ 专题 11 配套演示（教学模拟，速度单位是"每一步处理几条"，不是真实吞吐）。额度规格用真实值 {400, 200}：发送方起始 400 个额度，每发一条减 1；接收方每处理 200 条还 200 个；自己被卡住（对下游额度为 0）时，欠上游的额度先不还。把"存储写入速度"调低，看卡住怎么从下往上传，直到发布者被拖慢。</div>
+<div class="ctrl">
+  <button id="play">播放</button>
+  <button id="reset">重置</button>
+  <label>发布者想发 <input type="range" id="pub" min="1" max="12" value="6"><span id="pubv"></span></label>
+  <label>存储写入 <input type="range" id="store" min="1" max="12" value="12"><span id="storev"></span></label>
+  <span class="clock" id="clock"></span>
+</div>
+<div class="col" id="col"></div>
+<div class="log" id="log"></div>
+<div class="note">
+  要点：① 额度只在相邻两环之间流动，没有谁"看全局"；卡住是靠"不还额度"一环环传上去的。② 读取进程额度用完就暂停读这个连接的 socket，TCP 接收缓冲满了，发布者的发送就慢下来——发布者不会收到任何错误，只是变慢；管理界面里这个连接显示 <code>flow</code>（源码 <code>rabbit_reader</code>：正被额度卡住，或 5 秒内被卡住过）。③ 存储恢复快速后，额度一环环还回去，自动解除，不需要任何配置。④ quorum 队列不用这套额度：channel 发给它的命令在被执行前算"待处理"，达到 32 条（<code>quorum_commands_soft_limit</code>）就让读取进程暂停，效果相同。
+</div>
+<script>
+const INIT = 400, MORE = 200, TCPMAX = 300, STEPS_PER_FRAME = 1, VIS = 800;
+const names = [
+  ["读取进程", "从 socket 读帧"],
+  ["channel 进程", "路由，找到目标队列"],
+  ["队列进程", "排队，交给存储"],
+  ["存储", "写文件（模拟的瓶颈）"],
+];
+let S;
+function reset() {
+  S = { t: 0, tcp: 0, pubSent: [], storeDone: [], inbox: [0, 0, 0, 0],
+        credit: [INIT, INIT, INIT],     // credit[i]：第 i 环手里对第 i+1 环的额度
+        debt: [0, 0, 0],                // debt[i]：第 i+1 环欠第 i 环、还没还的额度（处理了多少条）
+        deferred: [0, 0, 0],            // 被卡住时攒着没还的 bump 数量
+        lastBlocked: [-1e9, -1e9, -1e9, -1e9], flowSince: null, msg: "" };
+  build(); render();
+}
+const $ = id => document.getElementById(id);
+function build() {
+  let h = `<div class="stage pub" id="s-pub"><div class="row"><span class="name">网关（发布者）</span><span class="role">业务服务，不是 RabbitMQ 组件</span><span class="num" id="pubrate"></span></div>
+    <div class="row"><span class="arrow" style="min-width:150px">TCP 接收缓冲</span><div class="bar"><i id="tcpbar"></i></div><span class="num" id="tcpnum"></span></div></div>`;
+  for (let i = 0; i < 4; i++) {
+    h += `<div class="stage" id="s${i}"><div class="row"><span class="name">${names[i][0]}</span><span class="role">${names[i][1]}</span><span class="st" id="st${i}">运行</span></div>
+      <div class="row"><span class="arrow" style="min-width:150px">待处理（邮箱）</span><div class="bar inbox"><i id="ib${i}"></i></div><span class="num" id="in${i}"></span></div></div>`;
+    if (i < 3) h += `<div class="link"><div class="row"><span class="lab">${names[i][0]}手里的额度</span><div class="bar credit"><i id="cr${i}"></i></div><span class="num" id="crn${i}"></span></div>
+      <div class="row"><span class="lab">${names[i + 1][0]}欠的额度</span><div class="bar debt"><i id="db${i}"></i></div><span class="num" id="dbn${i}"></span></div></div>`;
+  }
+  $('col').innerHTML = h;
+}
+function rates() { return { pub: +$('pub').value, store: +$('store').value, proc: 12 }; }
+function blocked(i) { return i < 3 && S.credit[i] <= 0; }
+function processed(i) {           // 第 i 环处理了一条来自第 i-1 环的消息：记账，够 200 就还额度
+  if (i === 0) return;            // 读取进程的上游是 socket，不走额度
+  const k = i - 1;
+  S.debt[k] += 1;
+  if (S.debt[k] >= MORE) {
+    S.debt[k] -= MORE;
+    if (blocked(i)) S.deferred[k] += MORE; else S.credit[k] += MORE;
+  }
+}
+function step() {
+  const r = rates();
+  S.t += 1;
+  // 发布者往 TCP 缓冲里写
+  const room = TCPMAX - S.tcp, sent = Math.min(r.pub, room);
+  S.tcp += sent; S.pubSent.push(sent); if (S.pubSent.length > 50) S.pubSent.shift();
+  // 从下往上处理，避免同一步里一条消息穿过多环
+  const st = Math.min(r.store, S.inbox[3]);
+  for (let n = 0; n < st; n++) { S.inbox[3]--; processed(3); }
+  S.storeDone.push(st); if (S.storeDone.length > 50) S.storeDone.shift();
+  for (let i = 2; i >= 0; i--) {
+    let n = 0;
+    while (n < r.proc && S.inbox[i] > 0 && S.credit[i] > 0) { S.inbox[i]--; S.credit[i]--; S.inbox[i + 1]++; processed(i); n++; }
+  }
+  // 读取进程：有额度才从 socket 读
+  let n = 0;
+  while (n < r.proc && S.tcp > 0 && S.credit[0] > 0) { S.tcp--; S.credit[0]--; S.inbox[1]++; n++; }
+  S.inbox[0] = 0;
+  // 解除卡住时，把攒着的额度还给上游
+  for (let i = 1; i < 3; i++) if (!blocked(i) && S.deferred[i - 1] > 0) { S.credit[i - 1] += S.deferred[i - 1]; S.deferred[i - 1] = 0; }
+  for (let i = 0; i < 3; i++) if (blocked(i)) S.lastBlocked[i] = S.t;
+}
+const avg = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : 0;
+function render() {
+  const r = rates();
+  $('pubv').textContent = r.pub + " 条/步"; $('storev').textContent = r.store + " 条/步";
+  $('clock').textContent = "第 " + S.t + " 步";
+  const pa = avg(S.pubSent);
+  $('pubrate').textContent = "实际发出 " + pa.toFixed(1) + " 条/步";
+  $('tcpbar').style.width = (100 * S.tcp / TCPMAX) + "%"; $('tcpnum').textContent = S.tcp + " / " + TCPMAX;
+  $('s-pub').className = "stage pub" + (S.tcp >= TCPMAX ? " blocked" : "");
+  for (let i = 0; i < 4; i++) {
+    const shown = i === 0 ? S.tcp : S.inbox[i];
+    $('ib' + i).style.width = Math.min(100, 100 * (i === 0 ? 0 : S.inbox[i]) / VIS) + "%";
+    $('in' + i).textContent = i === 0 ? "直接转发" : S.inbox[i] + " 条";
+    const b = blocked(i), recent = S.t - S.lastBlocked[i] < 25;
+    $('s' + i).className = "stage" + (b ? " blocked" : "");
+    const lab = i === 0 ? (b || recent ? "flow：额度用完，暂停读 socket" : "running") : (b ? "被卡住：额度用完" : (i === 3 ? "写入中" : "运行"));
+    $('st' + i).textContent = lab; $('st' + i).className = "st" + (b || (i === 0 && recent) ? " bad" : "");
+  }
+  for (let i = 0; i < 3; i++) {
+    $('cr' + i).style.width = Math.min(100, 100 * S.credit[i] / INIT) + "%"; $('crn' + i).textContent = S.credit[i] + " / 400";
+    $('db' + i).style.width = (100 * S.debt[i] / MORE) + "%";
+    $('dbn' + i).textContent = S.debt[i] + " / 200" + (S.deferred[i] ? "（攒着 " + S.deferred[i] + "）" : "");
+  }
+  const chain = [0, 1, 2].filter(blocked).map(i => names[i][0]);
+  if (chain.length) S.msg = `<b>被卡住：${chain.join(" → ")}</b>。` + (blocked(0) ? "读取进程已暂停读这个连接，TCP 缓冲在涨，发布者被拖到约 " + avg(S.storeDone).toFixed(1) + " 条/步（= 存储的速度）。" : "卡住正在往上游传。");
+  else S.msg = r.store >= r.pub ? "存储跟得上：额度不断还回来，各环都在运行。" : "存储比发布慢：存储的邮箱在涨，额度很快会用完。";
+  $('log').innerHTML = S.msg;
+}
+let playing = false;
+function loop() { if (!playing) return; for (let k = 0; k < STEPS_PER_FRAME; k++) step(); render(); requestAnimationFrame(loop); }
+$('play').onclick = () => { playing = !playing; $('play').textContent = playing ? "暂停" : "播放"; if (playing) requestAnimationFrame(loop); };
+$('reset').onclick = () => { playing = false; $('play').textContent = "播放"; reset(); };
+$('pub').oninput = $('store').oninput = render;
+reset();
+</script>
+</body>
+</html>

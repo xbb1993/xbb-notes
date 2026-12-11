@@ -111,7 +111,8 @@ const rabbitmqSidebar = [
   ]),
   group('rabbitmq', '核心模块三 · 复制与故障', ['t07-quorum-queues', 't08-cluster-failover']),
   group('rabbitmq', '核心模块四 · 失败、延迟与积压', ['t09-dead-letter-retry', 't10-delayed-messages', 't11-flow-control-backlog']),
-  group('rabbitmq', '速览合集', ['t15-deploy-ops', 't16-monitoring-tools']),
+  group('rabbitmq', '核心模块五 · 综合', ['t12-capstone']),
+  group('rabbitmq', '速览合集', ['t13-protocols-clients', 't14-queue-types', 't15-deploy-ops', 't16-monitoring-tools', 't17-ecosystem-versions']),
 ]
 
 export default defineConfig({

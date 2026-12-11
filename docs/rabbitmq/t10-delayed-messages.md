@@ -5,6 +5,7 @@
 > **读法**：先读第〇节"先看模型"，再读正文的推导和实测。配套动画：<a href="/xbb-notes/rabbitmq-t10-delay.html" target="_blank">延迟队列的队头阻塞 vs 档位队列 vs 原生延迟</a>。
 > **版本**：以 4.4 为准，与 3.13 的差异见 1.12 节；实验为**云端 4.4.1 实测**（单节点），客户端 pika 1.5.0。
 > **说明**：本笔记公开发布，名称与数据均为虚构。
+> **修订（2026-12-10）**：读者问"`x-expires` 和两种消息 TTL 什么关系；队列被删后生产者再发消息怎么办"。1.2 节新增"三个过期"对比、"没人用"的实测（classic 与 quorum 不同）、队列被删后的发布路径；易混淆表、checklist、本地复现相应补充，新增脚本 `t10b.py`。
 
 ## 〇、先看模型（读正文之前）
 
@@ -101,9 +102,73 @@
 
 **过期的消息去哪**：变成死信，原因是 `expired`（专题 9 的四种原因之一）。没配死信交换机就被丢弃——这就是丢失点 ⑧ 里"过期"的那一半。
 
-**别和队列 TTL 搞混**：`x-expires` 是**队列本身**多久没人用就被删除，不是消息的 TTL；队列被删时里面的消息不会变成死信（专题 9）。
-
 **什么时候检查过期**（官方文档）：队列级 TTL，broker 会在到期时或到期后不久移除消息；而单条消息的 TTL，只有消息**到达队头**时才真正被丢弃或死信；quorum 队列同样是到达队头时才死信过期消息。这一条决定了下一节的结果。
+
+**别和 `x-expires` 搞混：三个"过期"**
+
+**结论：上面两种 TTL 管的都是"每条消息能活多久"；`x-expires` 管的是队列本身——队列"没人用"满一段时间，就连同里面的消息一起被删掉，消息不进死信。官方文档把 `x-expires` 叫"Queue TTL"，和"队列级消息 TTL"只差一个词，最容易混。**
+
+| 建议的叫法 | 参数 | 管的是谁 | 谁来设 | 到期后 |
+|---|---|---|---|---|
+| 队列统一的消息 TTL | `x-message-ttl` / policy `message-ttl` | 队列里的每一条消息 | 声明队列的一方，或运维用 policy | 这条消息死信（`expired`）或丢弃 |
+| 单条消息 TTL | 消息属性 `expiration` | 某一条消息 | 生产者 | 同上 |
+| **队列过期** | `x-expires` / policy `expires` | 队列本身 | 声明队列的一方，或运维用 policy | **整个队列被删**，里面的消息不进死信 |
+
+**"没人用"怎么算**：官方定义是没有消费者、最近没被重新声明、过期周期内没人 `basic.get`。注意这里**不包括发布消息**——生产者一直往里发，队列照样会过期。
+
+实测（`x-expires` = 3000 ms，队列配了死信交换机，用 `rabbitmqctl list_queues` 观察，它只读信息、不会续期）：
+
+```text
+== publish（classic）：队列 x-expires=3000 ms，配了死信交换机；不挂消费者，每 0.5 s 发一条（confirm + mandatory）
+   1.2s 发第  1 条：已 ack，进了队列；队列在，1 条；死信队列 0 条
+   3.0s 发第  2 条：已 ack，进了队列；队列在，2 条；死信队列 0 条
+   4.8s 发第  3 条：被退回（312 NO_ROUTE，没有队列可去），随后仍收到 ack；队列不存在；死信队列 0 条
+   6.7s 发第  4 条：被退回（312 NO_ROUTE，没有队列可去），随后仍收到 ack；队列不存在；死信队列 0 条
+   ……（之后每一条都一样）
+== quorum：x-expires=6000 ms，每 2 s 重新声明一次（一直不停）
+   2.9s 队列在 重新声明成功
+   5.7s 队列在 重新声明成功
+   8.6s 队列在 重新声明成功
+   9.5s 队列不存在
+== classic：x-expires=6000 ms，每 2 s 重新声明一次（一直不停）
+   2.8s 队列在 重新声明成功
+   ……（每 2～3 秒声明一次）
+  19.8s 队列在
+```
+
+（`rabbitmqctl` 每次约 1.8 秒，所以实际发布间隔比 0.5 秒长。）
+
+- 一直在发消息，队列仍在 3 秒左右被删；队列里那 2 条没有进死信队列。
+- quorum 队列被持续重新声明，照样在约 9 秒时被删；classic 队列一直活着。
+
+把四个实验（发布 / 消费者 / 重新声明 / 被动声明）在两种队列上都跑一遍，汇总：
+
+| 这个动作能不能让队列"算在用" | classic | quorum |
+|---|---|---|
+| 挂着消费者 | 能（取消后才开始计时，实测） | 能（实测） |
+| `basic.get` | 能（源码） | 能（源码） |
+| 重新声明 `queue.declare` | 能（实测） | **不能**（4.4.1 实测） |
+| 被动声明（只检查在不在） | **能**（实测） | 不能（实测） |
+| 发布消息 | 不能（实测） | 不能（实测） |
+
+为什么两种队列不一样（4.4.1 源码）：
+
+- classic：队列进程处理 `stat` 请求时会重置过期计时器（`rabbit_amqqueue_process.erl` 的 `handle_call(stat, ...)`），而 `queue.declare`——包括被动声明——都会走这个请求，`basic.get` 也会重置。
+- quorum：只看状态里的 `last_active`，它只在出队（`basic.get`）、消费者被移除或断开时更新（`rabbit_fifo.erl`）；重新声明一个已存在的 quorum 队列，不会给它发任何命令。所以官方文档里"重新声明会续期"对 quorum 队列不成立。
+- 一个副作用：用被动声明做"队列在不在"的健康检查（Spring 的 `RabbitAdmin.getQueueProperties` 就是被动声明），会让 classic 队列一直续期、永远不过期。
+
+**队列被删以后，生产者再发会怎样**——用 receiver 的队列举例，假设设了 `x-expires` = 1 天，receiver 停机 2 天：
+
+| 时间 | 发生了什么 | 结果 |
+|---|---|---|
+| 第 0 天 | receiver 停了，队列开始算"没人用" | 积压的读数还在队列里 |
+| 满 1 天 | 队列被删，它的绑定也一起删掉 | 积压的读数消失，不进死信 |
+| 第 1～2 天 | 网关照常发布；交换机还在，但没有绑定可走 | 消息**不可路由**：默认（`mandatory=false`）静默丢弃；开了 confirm 照样收到 ack（实测） |
+| 第 2 天 | receiver 重启，Spring 的 `RabbitAdmin` 在建立连接时按 Bean 重新声明队列和绑定 | 队列回来了，但是**空的**；中间的读数全部丢失 |
+
+生产者想知道"没有队列可去"，有两个办法（专题 2）：发布时设 `mandatory=true`，不可路由的消息被退回（Spring：`rabbitTemplate.setMandatory(true)` + `ReturnsCallback`）；或者给交换机配备用交换机兜底。另外，如果交换机本身是 auto-delete 的，最后一个绑定删掉时它也会被删，之后发布会收到 404、channel 被关闭——至少会报错。
+
+**所以**：放业务数据的持久队列不要设 `x-expires`。它适合"主人走了队列就没用"的临时队列，比如每个客户端自己的回复队列。
 
 ### 1.3 TTL + 死信拼延迟队列，以及队头阻塞
 
@@ -300,7 +365,10 @@ classic 队列：依次发 A（头 x-opt-delivery-time = 现在 + 5 秒）、B�
 |---|---|
 | TTL ≠ 延迟 | TTL 到期是"作废"，延迟到期是"开始可用"；延迟队列是借 TTL + 死信拼出来的 |
 | `expiration` ≠ 数字 | 是字符串形式的毫秒数 |
-| `x-message-ttl` ≠ `x-expires` | 前者管消息，后者管队列本身 |
+| `x-message-ttl` ≠ `x-expires` | 前者管消息，后者管队列本身；文档里的"Queue TTL"指的是 `x-expires` |
+| 一直有消息发进来 ≠ 队列在用 | 发布不续期；没有消费者的队列照样被 `x-expires` 删掉 |
+| 重新声明能续期 ≠ 两种队列都成立 | 4.4.1 实测只有 classic 续期；quorum 只认消费者和 `basic.get` |
+| 队列被删后发布 ≠ 报错 | 交换机还在时是不可路由：默认静默丢弃，confirm 照样 ack |
 | 单条 TTL 到期 ≠ 立即被处理 | 要等它到达队头 |
 | 档位队列 ≠ 任意延迟 | 只能从预设档位里选 |
 | `x-opt-delivery-time` ≠ 延迟毫秒数 | 是绝对时刻（毫秒时间戳） |
@@ -318,6 +386,7 @@ classic 队列：依次发 A（头 x-opt-delivery-time = 现在 + 5 秒）、B�
 3. 原生延迟：quorum 准时，classic 立即投递（1.6 节）。
 4. 延迟中的消息：messages = 1、ready = 0，`basic.get` 取不到（1.6 节）。
 5. 缺数检查：前两次忽略，最后一次报缺数（1.7 节）。
+6. `x-expires`：一直发布也会过期、积压不进死信、之后发布不可路由；重新声明与被动声明只给 classic 续期（1.2 节）。
 
 ### 3.2 出问题时看哪里
 
@@ -330,6 +399,7 @@ classic 队列：依次发 A（头 x-opt-delivery-time = 现在 + 5 秒）、B�
 | 发布开始被拒绝 | 队列长度上限、溢出策略 | 等待中的延迟消息也占长度上限（专题 11） |
 | 节点重启后延迟消息没了 | 是否用的延迟消息插件 | 插件只存一份 |
 | 缺数检查误报 | "最新读数时间"存在哪 | 存在进程内存里，重启后丢了 |
+| 队列莫名消失，期间的消息找不到、也不在死信队列 | 队列参数和 policy 里有没有 `x-expires` / `expires`；生产者有没有收到退回 | 消费者长时间不在，队列过期被删；之后的发布不可路由被丢弃 |
 
 ```bash
 rabbitmqctl list_queues name type messages messages_ready messages_unacknowledged   # 延迟中的消息：messages 有、ready 没有
@@ -349,6 +419,14 @@ python3 t10.py hol        # 也可以：tiers / native / stats / gap
 
 脚本：<a href="/xbb-notes/rabbitmq/t10.py" target="_blank">t10.py</a>（会删除并重建以 `t10.` 开头的测试队列）。
 
+`x-expires` 的实验：
+
+```bash
+python3 t10b.py all classic     # 模式：publish / consumer / redeclare / passive / all；队列类型：classic / quorum
+```
+
+脚本：<a href="/xbb-notes/rabbitmq/t10b.py" target="_blank">t10b.py</a>（会删除并重建 `t10x.` 开头的测试队列；用 `rabbitmqctl` 观察，本地设 `RMQCTL="docker exec rmq rabbitmqctl"`）。
+
 ## 四、与其他章节的关联
 
 | 专题 | 关联 |
@@ -365,6 +443,8 @@ python3 t10.py hol        # 也可以：tiers / native / stats / gap
 
 - [ ] 能说出定时扫表的三个缺陷，以及事件驱动的思路
 - [ ] 能区分单条 TTL、队列级 TTL、`x-expires`，知道同时设置时取哪个
+- [ ] 能说出 `x-expires` 里"没人用"包括哪些动作、不包括发布，以及 classic 与 quorum 在重新声明上的区别
+- [ ] 能说出队列过期后生产者再发布会发生什么，以及怎么让生产者察觉
 - [ ] 能用"只看队头"解释单个延迟队列里的队头阻塞，并复述实验的时间线
 - [ ] 能说出档位队列为什么不阻塞，以及它的代价
 - [ ] 能说出延迟消息插件被放弃的原因
@@ -373,4 +453,4 @@ python3 t10.py hol        # 也可以：tiers / native / stats / gap
 - [ ] 能从取消、查询、精度、规模、可靠性几方面比较 broker 延迟和外部调度器
 - [ ] 知道 Spring 里设置单条 TTL 和原生延迟的写法
 
-> 依据：官方文档（4.4）Time-To-Live and Expiration、Quorum Queues（Delayed Messages、Deferred Messages）、Dead Letter Exchanges；延迟消息交换机插件仓库的归档说明（2026-04-16）；Spring AMQP 源码 `MessageProperties`（`setDeliveryTime`，4.2 起）、`AbstractExchange` 与 `@Exchange` 的弃用标记；其余为云端 4.4.1 实测。
+> 依据：官方文档（4.4）Time-To-Live and Expiration（含 Queue TTL 一节）、Quorum Queues（Delayed Messages、Deferred Messages）、Dead Letter Exchanges；延迟消息交换机插件仓库的归档说明（2026-04-16）；RabbitMQ 4.4.1 源码 `rabbit_amqqueue_process.erl`（`stat` 与 `basic_get` 重置过期计时器）、`rabbit_fifo.erl`（`last_active` 与 `is_expired`）；Spring AMQP 源码 `MessageProperties`（`setDeliveryTime`，4.2 起）、`AbstractExchange` 与 `@Exchange` 的弃用标记；其余为云端 4.4.1 实测。

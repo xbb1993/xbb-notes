@@ -115,6 +115,12 @@ const rabbitmqSidebar = [
   group('rabbitmq', '速览合集', ['t13-protocols-clients', 't14-queue-types', 't15-deploy-ops', 't16-monitoring-tools', 't17-ecosystem-versions']),
 ]
 
+const kafkaSidebar = [
+  { text: '学习总览', items: [{ text: '路线图与目录', link: '/kafka/' }] },
+  // 每输出一篇笔记，在这里用 group('kafka', '模块名', ['slug', ...]) 追加；笔记文件不存在时构建会报错，只加已写出的
+  // 模块：核心模块一 · 全景：日志模型 / 二 · 吞吐从哪里来 / 三 · 扩展：分区、消费者组与共享组 / 四 · 失败处理 / 五 · 复制与精确一次 / 六 · 综合；速览（专题 14～17）单独放一组 '速览合集'
+]
+
 export default defineConfig({
   lang: 'zh-CN',
   title: "Engineer's Notes",
@@ -132,6 +138,7 @@ export default defineConfig({
       '/mqtt/': mqttSidebar,
       '/influxdb/': influxdbSidebar,
       '/rabbitmq/': rabbitmqSidebar,
+      '/kafka/': kafkaSidebar,
     },
     search: {
       provider: 'local',

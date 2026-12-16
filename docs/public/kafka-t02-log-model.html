@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kafka 专题 2 动画：分区、偏移量与各组的读位置</title>
+<style>
+  body { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; padding: 20px; background: #fafafa; color: #222; }
+  h1 { font-size: 18px; margin: 0 0 6px; }
+  p.lead { margin: 0 0 14px; color: #555; font-size: 14px; line-height: 1.6; }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+  button { font-size: 14px; padding: 6px 12px; border: 1px solid #bbb; background: #fff; border-radius: 6px; cursor: pointer; }
+  button:hover { background: #f1f3f4; }
+  .part { display: flex; align-items: center; margin: 10px 0 2px; }
+  .pname { width: 70px; font-weight: bold; font-size: 14px; }
+  .cells { display: flex; gap: 4px; min-height: 46px; align-items: center; }
+  .cell { width: 62px; height: 42px; border: 1px solid #888; border-radius: 4px; font-size: 12px; text-align: center; display: flex; flex-direction: column; justify-content: center; }
+  .cell small { color: #555; }
+  .gone { width: 62px; height: 42px; border: 1px dashed #bbb; border-radius: 4px; font-size: 12px; color: #999; display: flex; align-items: center; justify-content: center; }
+  .marks { display: flex; gap: 4px; margin-left: 70px; min-height: 18px; font-size: 12px; }
+  .mk { width: 62px; text-align: center; line-height: 16px; }
+  table { border-collapse: collapse; margin-top: 16px; font-size: 14px; }
+  td, th { border: 1px solid #bbb; padding: 4px 12px; text-align: center; }
+  th { background: #f1f3f4; }
+  #log { margin-top: 12px; font-size: 13px; color: #444; min-height: 60px; line-height: 1.7; }
+  .m1 { background: #e8f0fe; } .m2 { background: #e6f4ea; } .m3 { background: #fef3e0; } .m4 { background: #fce8e6; } .m5 { background: #f3e8fd; }
+</style>
+</head>
+<body>
+<h1>分区、偏移量与各组的读位置</h1>
+<p class="lead">网关不断写入电表读数（名称虚构）。读数按电表编号进分区：m1、m3 → 分区 0；m4、m5 → 分区 1；m2 → 分区 2（哈希结果为示意）。
+每个消费者组在每个分区上只记一个整数："下一次读哪个偏移量"。字母标记表示组的位置：W = writer，A = alarm，D = daily，R = rebuild。
+每个分区超过 12 条时，最旧的 4 条作为一整块被清掉（保留期到了）。</p>
+<div class="bar">
+  <button id="play">暂停</button>
+  <button id="slow">daily 变慢 / 恢复</button>
+  <button id="rewind">daily 回放到最早还在的位置</button>
+  <button id="addR">新增组 rebuild（从最早还在的位置读）</button>
+  <button id="reset">重新开始</button>
+</div>
+<div id="parts"></div>
+<table id="tbl"></table>
+<div id="log"></div>
+<script>
+const KEYS = ['m1','m2','m3','m4','m5'];
+const PART = { m1: 0, m3: 0, m4: 1, m5: 1, m2: 2 };
+const N = 3, CAP = 12, DROP = 4;
+let parts, groups, tick, running = true, keyIdx, minute, dailySlow, timer;
+function init() {
+  parts = Array.from({ length: N }, () => ({ start: 0, recs: [] })); // recs[i] 的偏移量 = start + i
+  groups = { W: { name: 'writer', pos: [0,0,0], every: 1 }, A: { name: 'alarm', pos: [0,0,0], every: 1 }, D: { name: 'daily', pos: [0,0,0], every: 3 } };
+  tick = 0; keyIdx = 0; minute = 0; dailySlow = false; logLines = [];
+  render();
+}
+let logLines = [];
+function log(s) { logLines.unshift(s); logLines = logLines.slice(0, 4); }
+function end(p) { return parts[p].start + parts[p].recs.length; }
+function step() {
+  tick++;
+  // 写入一条
+  const k = KEYS[keyIdx % KEYS.length]; keyIdx++;
+  if (keyIdx % KEYS.length === 0) minute += 15;
+  const p = PART[k];
+  const off = end(p);
+  parts[p].recs.push({ k, t: String(Math.floor(minute / 60)).padStart(2,'0') + ':' + String(minute % 60).padStart(2,'0'), off });
+  // 保留：整块清掉最旧的
+  if (parts[p].recs.length > CAP) {
+    parts[p].recs.splice(0, DROP); parts[p].start += DROP;
+    log(`分区 ${p} 清掉了偏移量 ${parts[p].start - DROP}～${parts[p].start - 1}（整块到期），与有没有人读过无关`);
+    for (const g of Object.values(groups)) if (g.pos[p] < parts[p].start) {
+      log(`${g.name} 在分区 ${p} 的位置 ${g.pos[p]} 已被清掉，只能跳到 ${parts[p].start}：中间的数据它再也读不到了`);
+      g.pos[p] = parts[p].start;
+    }
+  }
+  // 各组读取：每轮在每个分区最多读 1 条
+  for (const g of Object.values(groups)) {
+    const every = g === groups.D && dailySlow ? 8 : g.every;
+    if (tick % every !== 0) continue;
+    for (let q = 0; q < N; q++) if (g.pos[q] < end(q)) g.pos[q]++;
+  }
+  render();
+}
+function render() {
+  const box = document.getElementById('parts'); box.innerHTML = '';
+  for (let p = 0; p < N; p++) {
+    const row = document.createElement('div'); row.className = 'part';
+    row.innerHTML = `<div class="pname">分区 ${p}</div>`;
+    const cells = document.createElement('div'); cells.className = 'cells';
+    if (parts[p].start > 0) cells.innerHTML += `<div class="gone">0～${parts[p].start - 1}<br>已清理</div>`;
+    for (const r of parts[p].recs) cells.innerHTML += `<div class="cell ${r.k}">${r.k} ${r.t}<small>偏移量 ${r.off}</small></div>`;
+    row.appendChild(cells); box.appendChild(row);
+    const marks = document.createElement('div'); marks.className = 'marks';
+    const slots = (parts[p].start > 0 ? 1 : 0) + parts[p].recs.length + 1;
+    for (let i = 0; i < slots; i++) {
+      const off = parts[p].start + i - (parts[p].start > 0 ? 1 : 0);
+      const who = Object.entries(groups).filter(([, g]) => g.pos[p] === off && (parts[p].start === 0 || i > 0)).map(([c]) => c).join(' ');
+      marks.innerHTML += `<div class="mk">${who ? '▲ ' + who : ''}</div>`;
+    }
+    box.appendChild(marks);
+  }
+  const t = document.getElementById('tbl');
+  let h = '<tr><th>组</th>' + [...Array(N).keys()].map(p => `<th>分区 ${p}</th>`).join('') + '<th>落后条数</th></tr>';
+  for (const g of Object.values(groups)) {
+    const lag = [...Array(N).keys()].reduce((s, p) => s + end(p) - g.pos[p], 0);
+    h += `<tr><td>${g.name}</td>` + g.pos.map(x => `<td>${x}</td>`).join('') + `<td>${lag}</td></tr>`;
+  }
+  t.innerHTML = h;
+  document.getElementById('log').innerHTML = logLines.join('<br>');
+}
+document.getElementById('play').onclick = e => { running = !running; e.target.textContent = running ? '暂停' : '继续'; };
+document.getElementById('slow').onclick = () => { dailySlow = !dailySlow; log(dailySlow ? 'daily 变慢了：writer、alarm 不受影响' : 'daily 恢复正常速度'); render(); };
+document.getElementById('rewind').onclick = () => { groups.D.pos = parts.map(p => p.start); log('daily 把自己的位置改回各分区最早还在的偏移量：重读历史只是改一个整数，不需要网关重发'); render(); };
+document.getElementById('addR').onclick = () => { if (!groups.R) { groups.R = { name: 'rebuild', pos: parts.map(p => p.start), every: 1 }; log('新增组 rebuild：不影响写入，也不影响其他组，从还保留着的最早数据读起'); render(); } };
+document.getElementById('reset').onclick = init;
+init();
+timer = setInterval(() => { if (running) step(); }, 900);
+</script>
+</body>
+</html>

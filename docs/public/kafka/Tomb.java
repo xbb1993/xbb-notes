@@ -1,0 +1,2 @@
+import org.apache.kafka.clients.producer.*;import java.util.*;
+public class Tomb{public static void main(String[] a)throws Exception{Properties p=new Properties();p.put("bootstrap.servers","localhost:9201");p.put("key.serializer","org.apache.kafka.common.serialization.StringSerializer");p.put("value.serializer","org.apache.kafka.common.serialization.StringSerializer");try(var pr=new KafkaProducer<String,String>(p)){pr.send(new ProducerRecord<>(a[0],a[1],null)).get();}}}

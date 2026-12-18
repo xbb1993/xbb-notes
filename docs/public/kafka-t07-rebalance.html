@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kafka 专题 7 动画：三种再均衡回放（实测事件）</title>
+<style>
+  body { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; padding: 20px; background: #fafafa; color: #222; }
+  h1 { font-size: 18px; margin: 0 0 6px; }
+  p.lead { margin: 0 0 12px; color: #555; font-size: 14px; line-height: 1.6; max-width: 900px; }
+  .bar { display: flex; gap: 10px; align-items: center; margin-bottom: 14px; flex-wrap: wrap; }
+  button { font-size: 14px; padding: 6px 12px; border: 1px solid #bbb; background: #fff; border-radius: 6px; cursor: pointer; }
+  input[type=range] { width: 360px; }
+  .mode { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 10px 14px; margin-bottom: 12px; max-width: 900px; }
+  .mode h2 { font-size: 15px; margin: 0 0 8px; }
+  .row { display: flex; align-items: center; margin: 4px 0; }
+  .who { width: 30px; font-weight: bold; }
+  .parts { display: flex; gap: 6px; }
+  .p { width: 46px; height: 30px; border-radius: 4px; border: 1px solid #888; display: flex; align-items: center; justify-content: center; font-size: 13px; }
+  .A { background: #e8f0fe; } .B { background: #e6f4ea; } .C { background: #fef3e0; }
+  .orphan { background: #fce8e6; border-style: dashed; color: #b3261e; }
+  .log { font-size: 13px; color: #555; margin-top: 6px; min-height: 20px; }
+</style>
+</head>
+<body>
+<h1>三种再均衡回放：C 在第 15 秒加入</h1>
+<p class="lead">数据来自云端 Kafka 4.4.0 单节点实测：主题 6 个分区，持续写入；A、B 先加入，C 在第 15 秒加入；每条记录处理 5 ms、每次最多拉 500 条（每批约 2.5 秒）。
+每一行是一个消费者当前持有的分区；红色虚线框是"此刻谁都不持有"的分区。拖动时间条或点"播放"。单次实测，时间有波动，看规律即可。</p>
+<div class="bar">
+  <button id="play">播放</button>
+  <input type="range" id="t" min="12" max="36" step="0.05" value="12">
+  <span id="tv">12.0 s</span>
+</div>
+<div id="modes"></div>
+<script>
+// 每个模式：事件列表 [时间, 消费者, 持有分区]；在时间之后生效
+const MODES = [
+  { name: '急切式（RangeAssignor）', ev: [[0,'A',[0,1,2]],[0,'B',[3,4,5]],[0,'C',null],[15.02,'C',[]],[17.26,'A',[]],[18.99,'B',[]],[19.00,'A',[0,1]],[19.00,'B',[2,3]],[19.00,'C',[4,5]]],
+    notes: [[15.02,'C 启动，发起加入请求'],[17.26,'A 处理完手上这批，交出全部分区，在屏障前等待'],[18.99,'B 也处理完这批，交出全部分区'],[19.00,'一轮完成：重新分配全部 6 个分区']] },
+  { name: '协作式（CooperativeStickyAssignor）', ev: [[0,'A',[0,2,4]],[0,'B',[1,3,5]],[0,'C',null],[23.75,'C',[]],[25.21,'A',[0,2]],[26.32,'B',[1,3]],[30.26,'C',[4,5]]],
+    notes: [[15.02,'C 启动'],[23.75,'第一轮完成：C 入组但暂时没有分区'],[25.21,'A 只交出要移走的分区 4，0、2 照常处理'],[26.32,'B 只交出分区 5'],[30.26,'第二轮：4、5 交给 C']] },
+  { name: '新协议（group.protocol=consumer）', ev: [[0,'A',[]],[0,'B',[0,1,2]],[0,'C',null],[15.23,'C',[5]],[16.51,'A',[3,4]],[20.15,'B',[0,1]],[28.49,'C',[2,5]]],
+    notes: [[15.01,'C 启动'],[15.23,'C 先拿到空闲的分区 5'],[16.51,'A 拿到 3、4（这两个分区在 C 加入前就处于移交途中）'],[20.15,'B 处理完这批，交出分区 2'],[28.49,'协调者经心跳把 2 交给 C']] },
+];
+function stateAt(m, t) {
+  const s = {};
+  for (const [et, who, ps] of m.ev) if (et <= t) s[who] = ps;
+  return s;
+}
+function render(t) {
+  document.getElementById('tv').textContent = t.toFixed(1) + ' s';
+  const box = document.getElementById('modes'); box.innerHTML = '';
+  for (const m of MODES) {
+    const s = stateAt(m, t);
+    const held = new Set(); for (const k in s) if (s[k]) s[k].forEach(p => held.add(p));
+    let h = `<div class="mode"><h2>${m.name}</h2>`;
+    for (const who of ['A','B','C']) {
+      h += `<div class="row"><div class="who">${who}</div><div class="parts">`;
+      if (s[who] === null || s[who] === undefined) h += '<span style="color:#999;font-size:13px">未启动</span>';
+      else if (s[who].length === 0) h += '<span style="color:#999;font-size:13px">（没有分区）</span>';
+      else for (const p of s[who]) h += `<div class="p ${who}">${p}</div>`;
+      h += '</div></div>';
+    }
+    const orphan = [0,1,2,3,4,5].filter(p => !held.has(p));
+    h += `<div class="row"><div class="who" style="color:#b3261e">空</div><div class="parts">` + orphan.map(p => `<div class="p orphan">${p}</div>`).join('') + '</div></div>';
+    const n = m.notes.filter(([nt]) => nt <= t).pop();
+    h += `<div class="log">${n ? n[0].toFixed(2) + 's：' + n[1] : ''}</div></div>`;
+    box.innerHTML += h;
+  }
+}
+const slider = document.getElementById('t');
+slider.oninput = () => render(parseFloat(slider.value));
+let timer = null;
+document.getElementById('play').onclick = e => {
+  if (timer) { clearInterval(timer); timer = null; e.target.textContent = '播放'; return; }
+  if (parseFloat(slider.value) >= 36) slider.value = 12;
+  e.target.textContent = '暂停';
+  timer = setInterval(() => {
+    let v = parseFloat(slider.value) + 0.1;
+    if (v > 36) { clearInterval(timer); timer = null; e.target.textContent = '播放'; v = 36; }
+    slider.value = v; render(v);
+  }, 50);
+};
+render(12);
+</script>
+</body>
+</html>

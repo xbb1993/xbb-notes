@@ -7,6 +7,8 @@ D=/opt/kdata/single
 CFG=/opt/kdata/single.properties
 export KAFKA_HEAP_OPTS="-Xms512m -Xmx512m"
 export JMX_PORT=${JMX_PORT:-9999}
+# 只在本机回环上开 JMX，避免依赖主机名解析
+export KAFKA_JMX_OPTS="-Dcom.sun.management.jmxremote -Dcom.sun.management.jmxremote.authenticate=false -Dcom.sun.management.jmxremote.ssl=false -Dcom.sun.management.jmxremote.host=127.0.0.1 -Djava.rmi.server.hostname=127.0.0.1"
 EXTRA="${EXTRA:-}"   # 追加到配置末尾的参数，如 EXTRA="num.io.threads=1"
 case "$1" in
 start)

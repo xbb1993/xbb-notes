@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kafka 专题 11 动画：LEO、高水位、ISR 与 leader 切换</title>
+<style>
+  body { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; padding: 20px; background: #fafafa; color: #222; }
+  h1 { font-size: 18px; margin: 0 0 6px; }
+  p.lead { margin: 0 0 12px; color: #555; font-size: 14px; line-height: 1.6; max-width: 900px; }
+  .bar { display: flex; gap: 10px; align-items: center; margin-bottom: 14px; }
+  button { font-size: 14px; padding: 6px 12px; border: 1px solid #bbb; background: #fff; border-radius: 6px; cursor: pointer; }
+  .card { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 12px 14px; max-width: 900px; }
+  .row { display: flex; align-items: center; margin: 6px 0; }
+  .who { width: 190px; font-size: 14px; }
+  .who .tag { font-size: 12px; color: #fff; border-radius: 4px; padding: 1px 6px; margin-left: 4px; }
+  .lead-tag { background: #e37400; } .isr-tag { background: #188038; } .out-tag { background: #9aa0a6; } .down-tag { background: #c5221f; }
+  .cells { display: flex; gap: 4px; position: relative; }
+  .c { width: 34px; height: 28px; border-radius: 4px; border: 1px solid #888; display: flex; align-items: center; justify-content: center; font-size: 13px; background: #fff; }
+  .com { background: #e6f4ea; } .unc { background: #fef3e0; } .lost { background: #fce8e6; border-style: dashed; color: #b3261e; text-decoration: line-through; }
+  .down .c { opacity: .4; }
+  .leo { width: 80px; font-size: 12px; color: #555; margin-left: 8px; }
+  .meta { font-size: 14px; margin: 10px 0 6px; }
+  .meta b { color: #1a73e8; }
+  .cap { font-size: 14px; line-height: 1.7; min-height: 72px; margin-top: 8px; }
+  .step { color: #888; font-size: 13px; }
+</style>
+</head>
+<body>
+<h1>一个分区的三个副本：LEO、高水位、ISR 与 leader 切换</h1>
+<p class="lead">逐步回放。绿色是已提交（所有 ISR 副本都有、消费者可读），橙色是只在部分副本上的数据，红色删除线是被截断丢掉的数据。示意动画，数字是为了讲清规则选的；文中实测数据见笔记。</p>
+<div class="bar"><button id="prev">上一步</button><button id="next">下一步</button><span class="step" id="sn"></span></div>
+<div class="card">
+  <div id="reps"></div>
+  <div class="meta" id="meta"></div>
+  <div class="cap" id="cap"></div>
+</div>
+<script>
+// 每步：logs（各副本的记录数组，元素为数字，负数表示被截断丢掉）、leader、isr、down、hw、说明
+const S = [
+ {logs:[[0,1,2,3,4,5],[0,1,2,3,4,5],[0,1,2,3,4,5]], leader:1, isr:[1,2,3], down:[], hw:6, epoch:1,
+  cap:'起点：三个副本都有 0～5。每个副本的 LEO（日志末端偏移）是 6；所有 ISR 副本都有的位置就是高水位 HW = 6，消费者能读到 0～5。'},
+ {logs:[[0,1,2,3,4,5,6,7],[0,1,2,3,4,5],[0,1,2,3,4,5]], leader:1, isr:[1,2,3], down:[], hw:6, epoch:1,
+  cap:'生产者把 6、7 写进 leader（broker 1），leader 的 LEO 变成 8。follower 还没来拉，HW 仍是 6：6、7 对消费者不可见。acks=1 的生产者此刻已经收到确认；acks=all 的还在等。'},
+ {logs:[[0,1,2,3,4,5,6,7],[0,1,2,3,4,5,6,7],[0,1,2,3,4,5,6]], leader:1, isr:[1,2,3], down:[], hw:7, epoch:1,
+  cap:'follower 像消费者一样向 leader 拉取：broker 2 拉到 7，broker 3 只拉到 6。leader 从拉取请求里得知它们的进度，HW = ISR 中最小的 LEO = 7。'},
+ {logs:[[0,1,2,3,4,5,6,7],[0,1,2,3,4,5,6,7],[0,1,2,3,4,5,6,7]], leader:1, isr:[1,2,3], down:[], hw:8, epoch:1,
+  cap:'broker 3 也追上，HW = 8。此时 6、7 已提交，acks=all 的生产者收到确认，消费者也能读到。follower 在下一次拉取的响应里得知新的 HW。'},
+ {logs:[[0,1,2,3,4,5,6,7,8,9],[0,1,2,3,4,5,6,7,8,9],[0,1,2,3,4,5,6,7]], leader:1, isr:[1,2,3], down:[3], hw:8, epoch:1,
+  cap:'broker 3 卡住（进程冻结）。leader 又写了 8、9，broker 2 照常拉取。但 broker 3 还在 ISR 里，HW 只能停在 8 —— acks=all 的写入全部等待，消费者看不到新数据（实测停了约 9 秒）。'},
+ {logs:[[0,1,2,3,4,5,6,7,8,9],[0,1,2,3,4,5,6,7,8,9],[0,1,2,3,4,5,6,7]], leader:1, isr:[1,2], down:[3], hw:10, epoch:1,
+  cap:'broker 3 的心跳超时（broker.session.timeout.ms，默认 9 秒），控制器把它移出 ISR。ISR 变成 {1,2}，HW 立刻前进到 10，积压的 acks=all 写入一起得到确认。'},
+ {logs:[[0,1,2,3,4,5,6,7,8,9],[0,1,2,3,4,5,6,7,8,9],[0,1,2,3,4,5,6,7]], leader:2, isr:[2], down:[1,3], hw:10, epoch:2,
+  cap:'broker 1（leader）宕机。控制器从 ISR 里选新 leader：broker 2。它拥有全部已提交数据 0～9，所以没有丢失。leader epoch 从 1 变成 2。'},
+ {logs:[[0,1,2,3,4,5,6,7,8,9],[0,1,2,3,4,5,6,7,8,9,10,11],[0,1,2,3,4,5,6,7]], leader:2, isr:[2], down:[1,3], hw:10, epoch:2,
+  cap:'新 leader 收下 10、11（acks=1 立即确认）。但 ISR 只剩它自己：若 min.insync.replicas=2，acks=all 的写入会被拒绝；而且在 4.x 里，即使 acks=1 写进来的数据，HW 也不会越过 min.isr 的要求前进（实测）。'},
+ {logs:[[0,1,2,3,4,5,6,7,8,9],[0,1,2,3,4,5,6,7,8,9,10,11],[0,1,2,3,4,5,6,7]], leader:3, isr:[3], down:[1,2], hw:8, epoch:3,
+  cap:'再设想 broker 2 也宕机，只有落后的 broker 3（只有 0～7、不在 ISR）先回来。默认不允许它当 leader，分区一直没有 leader、不可用。运维为了恢复可用打开了 unclean 选主，broker 3 当上 leader（epoch 3）：日志从此以它为准，HW 退回到 8。'},
+ {logs:[[0,1,2,3,4,5,6,7,8,9],[0,1,2,3,4,5,6,7,-8,-9,-10,-11],[0,1,2,3,4,5,6,7]], leader:3, isr:[2,3], down:[1], hw:8, epoch:3,
+  cap:'broker 2 回来，作为 follower 向 broker 3 拉取。它按 leader epoch 找到两边日志的分歧点（偏移量 8），把 8～11 截断再重新同步——其中 8、9 早已提交、被消费者读过。这就是 unclean 选主的代价（实测日志："Truncating ... below high watermark"）。'},
+];
+let i = 0;
+function render() {
+  const s = S[i];
+  document.getElementById('sn').textContent = `第 ${i + 1} / ${S.length} 步`;
+  let h = '';
+  for (let r = 0; r < 3; r++) {
+    const id = r + 1, down = s.down.includes(id);
+    let tags = '';
+    if (s.leader === id) tags += '<span class="tag lead-tag">leader</span>';
+    if (down) tags += '<span class="tag down-tag">宕机</span>';
+    else if (s.isr.includes(id)) tags += '<span class="tag isr-tag">ISR</span>';
+    else tags += '<span class="tag out-tag">不在 ISR</span>';
+    const log = s.logs[r];
+    let cells = '';
+    for (const v of log) {
+      if (v < 0) cells += `<div class="c lost">${-v}</div>`;
+      else cells += `<div class="c ${v < s.hw ? 'com' : 'unc'}">${v}</div>`;
+    }
+    const leo = log.filter(v => v >= 0).length;
+    h += `<div class="row ${down ? 'down' : ''}"><div class="who">broker ${id}${tags}</div><div class="cells">${cells}</div><div class="leo">LEO=${leo}</div></div>`;
+  }
+  document.getElementById('reps').innerHTML = h;
+  document.getElementById('meta').innerHTML = `ISR = {${s.isr.join(',')}}　高水位 <b>HW = ${s.hw}</b>　leader epoch = ${s.epoch}`;
+  document.getElementById('cap').textContent = s.cap;
+}
+document.getElementById('next').onclick = () => { if (i < S.length - 1) { i++; render(); } };
+document.getElementById('prev').onclick = () => { if (i > 0) { i--; render(); } };
+render();
+</script>
+</body>
+</html>

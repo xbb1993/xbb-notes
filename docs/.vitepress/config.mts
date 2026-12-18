@@ -123,7 +123,8 @@ const kafkaSidebar = [
   group('kafka', '核心模块二 · 吞吐从哪里来', ['t03-storage', 't04-producer', 't05-broker-requests', 't06-consumer-offsets']),
   group('kafka', '核心模块三 · 扩展：分区、消费者组与共享组', ['t07-consumer-groups', 't08-partition-scaling', 't09-share-groups']),
   group('kafka', '核心模块四 · 失败处理', ['t10-failure-handling']),
-  group('kafka', '速览合集', ['t15-retention-tiered']),
+  group('kafka', '核心模块五 · 复制与精确一次', ['t11-replication', 't12-exactly-once']),
+  group('kafka', '速览合集', ['t14-kraft-deploy', 't15-retention-tiered']),
 ]
 
 export default defineConfig({

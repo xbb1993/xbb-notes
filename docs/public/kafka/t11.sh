@@ -49,3 +49,9 @@ T=f$R; mk $T --config min.insync.replicas=2
 stopb 2; stopb 3; sleep 2; prod $T 1 4 200 /tmp/ack6.txt | tail -1
 java -cp "$CLS:$K/libs/*" ReplExp hw $T 2 2>/dev/null | tail -1
 startb 2; sleep 8; java -cp "$CLS:$K/libs/*" ReplExp hw $T 2 2>/dev/null | tail -1; startb 3
+echo "== 7. 新 leader 按副本列表顺序选，不比较数据新旧：冻结 broker 2 三秒（仍在 ISR），只有 broker 3 跟上，再 kill leader 1"
+for asg in 1:2:3 1:3:2; do T=g$(echo $asg|tr -d :)$R
+  $K/bin/kafka-topics.sh --bootstrap-server $B --create --topic $T --replica-assignment $asg
+  prod $T 1 14 1000 /tmp/ack7.txt > /dev/null & sleep 5
+  P2=$(pgrep -f b2.properties); kill -STOP $P2; sleep 3; ./cluster.sh kill 1; kill -CONT $P2; wait
+  echo "副本列表 $asg"; desc $T; verify $T /tmp/ack7.txt; startb 1; sleep 5; done

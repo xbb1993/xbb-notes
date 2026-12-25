@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Java 专题 2 动画：并发标记时的漏标与 SATB</title>
+<style>
+  body { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; padding: 20px; background: #fafafa; color: #222; }
+  h1 { font-size: 18px; margin: 0 0 6px; }
+  p.lead { margin: 0 0 12px; color: #555; font-size: 14px; line-height: 1.6; max-width: 900px; }
+  .bar { display: flex; gap: 10px; align-items: center; margin-bottom: 14px; }
+  button { font-size: 14px; padding: 6px 12px; border: 1px solid #bbb; background: #fff; border-radius: 6px; cursor: pointer; }
+  .card { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 12px 14px; max-width: 900px; }
+  .part { font-size: 14px; font-weight: bold; margin-bottom: 4px; }
+  .who { display: inline-block; font-size: 13px; color: #fff; border-radius: 4px; padding: 2px 8px; margin: 4px 0; }
+  .gc { background: #188038; } .app { background: #e37400; } .none { background: #9aa0a6; }
+  .cap { font-size: 14px; line-height: 1.7; min-height: 78px; margin-top: 6px; }
+  .step { color: #888; font-size: 13px; }
+  svg { width: 100%; max-width: 660px; height: auto; display: block; }
+</style>
+</head>
+<body>
+<h1>并发标记：漏标是怎么发生的，SATB 怎么补上</h1>
+<p class="lead">逐步回放。圆圈是对象，箭头是引用。白色 = 还没被标记到；灰色 = 自己已标记、它引用的对象还没检查；黑色 = 自己和它引用的对象都检查过了。标记结束时仍是白色的对象会被当作垃圾回收。示意动画，对象和步骤是为了讲清规则选的。</p>
+<div class="bar"><button id="prev">上一步</button><button id="next">下一步</button><span class="step" id="sn"></span></div>
+<div class="card">
+  <div class="part" id="part"></div>
+  <div id="pic"></div>
+  <span class="who" id="who"></span>
+  <div class="cap" id="cap"></div>
+</div>
+<script>
+// 对象位置
+const P = { R: [60, 70], A: [190, 70], B: [350, 70], C: [270, 190], D: [450, 190], G: [100, 190] };
+const E0 = ['RA', 'AB', 'BC', 'BD'];                 // 初始引用：根→A，A→B，B→C，B→D；G 没有人引用
+const E1 = ['RA', 'AB', 'BC', 'BD', 'AC'];           // 应用执行 a.x = b.x 之后
+const E2 = ['RA', 'AB', 'BD', 'AC'];                 // 应用再执行 b.x = null 之后
+// 每一步：part 所属部分；who 谁在动；col 各对象颜色（w/g/b）；edges 引用；add 新增的引用；cut 刚被删掉的引用；buf 缓冲区（null 表示不显示）；bad 标红的对象；cap 说明
+const S = [
+ {part:'一、不加任何防护', who:'gc', col:{A:'w',B:'w',C:'w',D:'w',G:'w'}, edges:E0,
+  cap:'标记开始。收集器要把所有活对象标出来；到结束时仍是白色的，就当作垃圾。G 没有任何引用指着它，是真正的垃圾。'},
+ {part:'一、不加任何防护', who:'gc', col:{A:'g',B:'w',C:'w',D:'w',G:'w'}, edges:E0,
+  cap:'从根出发：根引用着 A，A 被标记。A 引用的对象还没检查，所以 A 是灰色。'},
+ {part:'一、不加任何防护', who:'gc', col:{A:'b',B:'g',C:'w',D:'w',G:'w'}, edges:E0,
+  cap:'检查 A：把它引用的 B 标成灰色；A 自己和它的引用都处理完了，变成黑色。收集器不会再回头看黑色对象。'},
+ {part:'一、不加任何防护', who:'app', col:{A:'b',B:'g',C:'w',D:'w',G:'w'}, edges:E1, add:'AC',
+  cap:'标记和应用是同时运行的。这时应用线程执行 a.x = b.x：黑色的 A 指向了白色的 C。这是漏标的第一个条件。'},
+ {part:'一、不加任何防护', who:'app', col:{A:'b',B:'g',C:'w',D:'w',G:'w'}, edges:E2, cut:'BC',
+  cap:'应用线程接着执行 b.x = null：灰色的 B 不再指向 C。现在 C 只被黑色的 A 引用，而收集器不会再看 A。这是漏标的第二个条件。'},
+ {part:'一、不加任何防护', who:'gc', col:{A:'b',B:'b',C:'w',D:'g',G:'w'}, edges:E2,
+  cap:'收集器继续检查 B：B 现在只引用 D，把 D 标灰；B 变黑。'},
+ {part:'一、不加任何防护', who:'gc', col:{A:'b',B:'b',C:'w',D:'b',G:'w'}, edges:E2,
+  cap:'检查 D，D 变黑。已经没有灰色对象，标记结束。'},
+ {part:'一、不加任何防护', who:'none', col:{A:'b',B:'b',C:'w',D:'b',G:'w'}, edges:E2, bad:'C',
+  cap:'结果：G 是白色，确实是垃圾。但 C 也是白色，它会和 G 一起被回收，而 A 还握着指向它的引用。之后程序通过 A 访问 C，读到的是一块已经被回收、可能已经放了别的对象的内存。这就是漏标。'},
+ {part:'二、打开 SATB 写屏障', who:'none', col:{A:'b',B:'g',C:'w',D:'w',G:'w'}, edges:E0, buf:[],
+  cap:'回到应用线程插进来之前。这次打开 SATB（起始快照）写屏障：标记期间，每当一个引用字段要被改写，先把它原来的值记进缓冲区。'},
+ {part:'二、打开 SATB 写屏障', who:'app', col:{A:'b',B:'g',C:'w',D:'w',G:'w'}, edges:E1, add:'AC', buf:[],
+  cap:'应用执行 a.x = b.x。a.x 原来是 null，没有旧值可记，缓冲区还是空的。'},
+ {part:'二、打开 SATB 写屏障', who:'app', col:{A:'b',B:'g',C:'w',D:'w',G:'w'}, edges:E2, cut:'BC', buf:['C'],
+  cap:'应用执行 b.x = null。b.x 原来指向 C，屏障在覆盖之前把 C 记进缓冲区。这多出来的几条指令，就是并发标记让应用付出的代价。'},
+ {part:'二、打开 SATB 写屏障', who:'gc', col:{A:'b',B:'b',C:'w',D:'b',G:'w'}, edges:E2, buf:['C'],
+  cap:'收集器照常检查 B 和 D，它们都变黑。此时图上已经没有灰色对象，但缓冲区里还有记录。'},
+ {part:'二、打开 SATB 写屏障', who:'gc', col:{A:'b',B:'b',C:'b',D:'b',G:'w'}, edges:E2, buf:[],
+  cap:'收尾（一次很短的全停顿）：把缓冲区里记下的对象也标记掉，C 变黑。'},
+ {part:'二、打开 SATB 写屏障', who:'none', col:{A:'b',B:'b',C:'b',D:'b',G:'w'}, edges:E2, buf:[],
+  cap:'结果：C 保住了，只有 G 被回收。SATB 的效果是：标记开始那一刻活着的对象，这一轮都当作活的。代价是，假如应用后来把 a.x 也置空，C 其实已是垃圾，这一轮也不会回收它，要等下一轮（浮动垃圾）。'},
+ {part:'三、另一种补法：增量更新', who:'app', col:{A:'b',B:'g',C:'w',D:'w',G:'w'}, edges:E1, add:'AC', buf:['A'], ring:'A',
+  cap:'也可以盯住第一个条件：黑色的 A 被写入新引用时，屏障把 A 记下来，收尾时重新检查 A，同样能找到 C。这叫增量更新，已被移除的 CMS 收集器用的是它；G1 用的是 SATB。'},
+];
+const FILL = { w: '#fff', g: '#bdbdbd', b: '#333' };
+function frame(s) {
+  let h = '<svg viewBox="0 0 640 260" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,Segoe UI,PingFang SC,Microsoft YaHei,sans-serif">';
+  h += '<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#555"/></marker>'
+     + '<marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#c5221f"/></marker></defs>';
+  function seg(a, b) {
+    const [x1, y1] = P[a], [x2, y2] = P[b], d = Math.hypot(x2 - x1, y2 - y1), ux = (x2 - x1) / d, uy = (y2 - y1) / d;
+    return [x1 + ux * 26, y1 + uy * 26, x2 - ux * 28, y2 - uy * 28];
+  }
+  for (const e of s.edges) {
+    const [x1, y1, x2, y2] = seg(e[0], e[1]), hot = s.add === e;
+    h += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${hot ? '#c5221f' : '#555'}" stroke-width="${hot ? 2.6 : 1.6}" marker-end="url(#${hot ? 'arr' : 'ar'})"/>`;
+  }
+  if (s.cut) {
+    const [x1, y1, x2, y2] = seg(s.cut[0], s.cut[1]), mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
+    h += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#bbb" stroke-width="1.6" stroke-dasharray="5 4"/>`;
+    h += `<line x1="${mx - 8}" y1="${my - 8}" x2="${mx + 8}" y2="${my + 8}" stroke="#c5221f" stroke-width="2.6"/><line x1="${mx - 8}" y1="${my + 8}" x2="${mx + 8}" y2="${my - 8}" stroke="#c5221f" stroke-width="2.6"/>`;
+  }
+  h += `<rect x="${P.R[0] - 30}" y="${P.R[1] - 20}" width="60" height="40" rx="6" fill="#e8f0fe" stroke="#555" stroke-width="1.5"/><text x="${P.R[0]}" y="${P.R[1] + 5}" font-size="14" text-anchor="middle">根</text>`;
+  for (const k of ['A', 'B', 'C', 'D', 'G']) {
+    const [x, y] = P[k], c = s.col[k];
+    if (s.bad === k) h += `<circle cx="${x}" cy="${y}" r="31" fill="none" stroke="#c5221f" stroke-width="2.4" stroke-dasharray="5 4"/>`;
+    if (s.ring === k) h += `<circle cx="${x}" cy="${y}" r="31" fill="none" stroke="#e37400" stroke-width="2.4"/>`;
+    h += `<circle cx="${x}" cy="${y}" r="24" fill="${FILL[c]}" stroke="#333" stroke-width="1.6"/><text x="${x}" y="${y + 5}" font-size="15" font-weight="bold" text-anchor="middle" fill="${c === 'b' ? '#fff' : '#222'}">${k}</text>`;
+  }
+  h += `<text x="${P.G[0]}" y="${P.G[1] + 44}" font-size="12" text-anchor="middle" fill="#777">没有人引用</text>`;
+  if (s.bad) h += `<text x="${P[s.bad][0]}" y="${P[s.bad][1] + 48}" font-size="12.5" text-anchor="middle" fill="#c5221f">被误当成垃圾</text>`;
+  if (s.buf) {
+    h += `<rect x="520" y="40" width="104" height="70" rx="6" fill="#fff8d6" stroke="#b59a00" stroke-width="1.4"/><text x="572" y="60" font-size="12.5" text-anchor="middle">屏障的缓冲区</text>`;
+    h += `<text x="572" y="90" font-size="16" font-weight="bold" text-anchor="middle" fill="${s.buf.length ? '#222' : '#aaa'}">${s.buf.length ? s.buf.join('、') : '空'}</text>`;
+  }
+  return h + '</svg>';
+}
+const WHO = { gc: ['gc', '收集器线程在动'], app: ['app', '应用线程在动'], none: ['none', '停下来看一眼'] };
+let i = 0;
+function render() {
+  const s = S[i];
+  document.getElementById('sn').textContent = `第 ${i + 1} / ${S.length} 步`;
+  document.getElementById('part').textContent = s.part;
+  document.getElementById('pic').innerHTML = frame(s);
+  const w = document.getElementById('who'); w.className = 'who ' + WHO[s.who][0]; w.textContent = WHO[s.who][1];
+  document.getElementById('cap').textContent = s.cap;
+}
+if (typeof document !== 'undefined') {
+  document.getElementById('next').onclick = () => { if (i < S.length - 1) { i++; render(); } };
+  document.getElementById('prev').onclick = () => { if (i > 0) { i--; render(); } };
+  render();
+}
+</script>
+</body>
+</html>

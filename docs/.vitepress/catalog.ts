@@ -149,7 +149,13 @@ export const catalog: Category[] = [
       {
         text: 'Java',
         topics: [
-          { text: 'Java 并发与 JVM', status: 'candidate', desc: '内存模型、锁与并发容器、垃圾回收与调优。' },
+          {
+            text: 'Java 核心原理',
+            dir: 'java',
+            link: '/java/',
+            status: 'learning',
+            desc: '学习中（JDK 17 基线、21 / 25 对照）：JVM 内存与垃圾回收、类加载与即时编译、内存模型与锁、ConcurrentHashMap、线程池与异步编排、IO 模型与 Netty 线程模型、虚拟线程，以及内存、线程、CPU 故障的诊断方法。',
+          },
         ],
       },
       {

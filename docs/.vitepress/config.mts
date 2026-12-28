@@ -132,7 +132,7 @@ const javaSidebar = [
   { text: '学习总览', items: [{ text: '路线图与目录', link: '/java/' }] },
   // 每输出一篇笔记，在这里用 group('java', '模块名', ['slug', ...]) 追加；笔记文件不存在时构建会报错，只加已写出的
   // 模块：模块一 · JVM / 模块二 · 可见性与锁 / 模块三 · 核心集合 / 模块四 · 线程池与并发 / 模块五 · 网络 IO 与 Netty / 模块六 · 虚拟线程 / 模块七 · 综合
-  group('java', '模块一 · JVM', ['t01-memory-layout', 't02-gc-basics', 't03-g1']),
+  group('java', '模块一 · JVM', ['t01-memory-layout', 't02-gc-basics', 't03-g1', 't04-gc-selection-tuning', 't05-memory-diagnosis', 't06-classloading-jit']),
 ]
 
 export default defineConfig({

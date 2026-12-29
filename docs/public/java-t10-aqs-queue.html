@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Java 专题 10 动画：AQS 里线程怎样入队、挂起、被叫醒</title>
+<style>
+  body { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; padding: 20px; background: #fafafa; color: #222; }
+  h1 { font-size: 18px; margin: 0 0 6px; }
+  p.lead { margin: 0 0 12px; color: #555; font-size: 14px; line-height: 1.6; max-width: 900px; }
+  .bar { display: flex; gap: 10px; align-items: center; margin-bottom: 14px; }
+  button { font-size: 14px; padding: 6px 12px; border: 1px solid #bbb; background: #fff; border-radius: 6px; cursor: pointer; }
+  .card { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 12px 14px; max-width: 900px; }
+  .part { font-size: 14px; font-weight: bold; margin-bottom: 4px; }
+  .cap { font-size: 14px; line-height: 1.7; min-height: 84px; margin-top: 6px; }
+  .step { color: #888; font-size: 13px; }
+  svg { width: 100%; max-width: 760px; height: auto; display: block; }
+  code { background: #f1f3f4; padding: 1px 5px; border-radius: 4px; font-size: 13px; }
+</style>
+</head>
+<body>
+<h1>AQS：抢不到锁的线程怎样入队、挂起、被叫醒</h1>
+<p class="lead">逐步回放一把默认的（非公平）ReentrantLock。上排是锁自己记的两样东西：<code>state</code>（0 表示没人持有）和持有者；中间是等待队列；下排是四个线程此刻在干什么。所有名称均为虚构，步骤对应 JDK 17 的实现。</p>
+<div class="bar"><button id="prev">上一步</button><button id="next">下一步</button><span class="step" id="sn"></span></div>
+<div class="card">
+  <div class="part" id="part"></div>
+  <div id="pic"></div>
+  <div class="cap" id="cap"></div>
+</div>
+<script>
+// 每一步：part 所属部分；state、owner 锁的两样东西；q 等待队列（第一个是队头，后面是等待者；w 表示已标成"需要叫醒"）；
+// th 四个线程的状态（run 在运行 / hold 持有锁 / park 挂起 / wake 刚被叫醒还没跑起来 / idle 还没出场）；hi 这一步要强调的线程；cap 说明
+const S = [
+ {part:'一、没有人抢', state:0, owner:'', q:null, th:{甲:'idle',乙:'idle',丙:'idle',丁:'idle'}, hi:'',
+  cap:'初始状态：state 是 0，没有持有者。等待队列还不存在，要等到第一次有人抢不到锁时才建。'},
+ {part:'一、没有人抢', state:1, owner:'甲', q:null, th:{甲:'hold',乙:'idle',丙:'idle',丁:'idle'}, hi:'甲',
+  cap:'甲调用 lock()：用一条 CAS 指令把 state 从 0 改成 1，成功，再把持有者记成自己。全程没有碰队列，也没有进操作系统。没有竞争时，加锁就是这一条 CAS。'},
+ {part:'二、抢不到：入队、挂起', state:1, owner:'甲', q:null, th:{甲:'hold',乙:'run',丙:'idle',丁:'idle'}, hi:'乙',
+  cap:'乙调用 lock()：CAS 失败，因为 state 已经是 1。乙不马上放弃：先建好一个代表自己的节点，再抢一次，还是失败。'},
+ {part:'二、抢不到：入队、挂起', state:1, owner:'甲', q:[{n:'队头'},{n:'乙'}], th:{甲:'hold',乙:'run',丙:'idle',丁:'idle'}, hi:'乙',
+  cap:'乙入队：队列还不存在，先建一个不代表任何线程的队头，再用 CAS 把自己的节点接到队尾。现在乙排在最前面，它再抢一次，仍然失败。'},
+ {part:'二、抢不到：入队、挂起', state:1, owner:'甲', q:[{n:'队头'},{n:'乙',w:1}], th:{甲:'hold',乙:'run',丙:'idle',丁:'idle'}, hi:'乙',
+  cap:'乙把自己的节点标成"需要叫醒"，然后再抢一次。这最后一次不能省：如果甲恰好在标记之前释放了锁，甲看不到标记，不会来叫乙，乙就可能一睡不醒。'},
+ {part:'二、抢不到：入队、挂起', state:1, owner:'甲', q:[{n:'队头'},{n:'乙',w:1}], th:{甲:'hold',乙:'park',丙:'idle',丁:'idle'}, hi:'乙',
+  cap:'还是没抢到，乙挂起（park）：告诉操作系统不要再给它 CPU。此时乙的线程状态是 WAITING，不是 BLOCKED。'},
+ {part:'二、抢不到：入队、挂起', state:1, owner:'甲', q:[{n:'队头'},{n:'乙',w:1},{n:'丙',w:1}], th:{甲:'hold',乙:'park',丙:'park',丁:'idle'}, hi:'丙',
+  cap:'丙也来了，过程相同：抢、失败、建节点、接到队尾（排在乙后面）、标成"需要叫醒"、挂起。区别是丙不在最前面，入队以后它不再去抢，只等前面的乙先走。'},
+ {part:'三、释放与叫醒', state:0, owner:'', q:[{n:'队头'},{n:'乙'},{n:'丙',w:1}], th:{甲:'run',乙:'wake',丙:'park',丁:'idle'}, hi:'甲',
+  cap:'甲调用 unlock()：把 state 改回 0，清掉持有者；然后看队头后面的第一个节点（乙），它标着"需要叫醒"，于是去掉标记并 unpark(乙)。注意此刻锁是空的：甲没有把锁交给乙，只是叫了它一声。'},
+ {part:'三、释放与叫醒', state:1, owner:'乙', q:[{n:'乙（新的队头）'},{n:'丙',w:1}], th:{甲:'run',乙:'hold',丙:'park',丁:'idle'}, hi:'乙',
+  cap:'乙过了一小会儿才真正跑起来（实测约 10 微秒）。它发现自己排在最前面，再抢：CAS 把 state 从 0 改成 1，成功。乙的节点成为新的队头，旧队头被丢弃。丙还在睡，要等乙释放时才会被叫醒。'},
+ {part:'四、插队（非公平）', state:0, owner:'', q:[{n:'队头'},{n:'乙'},{n:'丙',w:1}], th:{甲:'run',乙:'wake',丙:'park',丁:'run'}, hi:'丁',
+  cap:'回到甲刚释放的那一刻：乙已经被叫醒，但还没跑起来。这时丁第一次来调用 lock()。'},
+ {part:'四、插队（非公平）', state:1, owner:'丁', q:[{n:'队头'},{n:'乙'},{n:'丙',w:1}], th:{甲:'run',乙:'wake',丙:'park',丁:'hold'}, hi:'丁',
+  cap:'丁直接做 CAS，state 正好是 0，成功。丁没有进队列就拿到了锁，排在了等了很久的乙、丙前面。这就是非公平：正在运行的线程不必等刚被叫醒的线程，锁一刻也没有空着。'},
+ {part:'四、插队（非公平）', state:1, owner:'丁', q:[{n:'队头'},{n:'乙',w:1},{n:'丙',w:1}], th:{甲:'run',乙:'park',丙:'park',丁:'hold'}, hi:'乙',
+  cap:'乙醒来再抢，失败。它原地多试几次（次数随被叫醒的次数增加），仍然失败，就重新标成"需要叫醒"，再次挂起。它在队列里的位置没有变，等丁释放时再被叫醒。'},
+ {part:'五、如果是公平锁', state:0, owner:'', q:[{n:'队头'},{n:'乙'},{n:'丙',w:1},{n:'丁',w:1}], th:{甲:'run',乙:'wake',丙:'park',丁:'park'}, hi:'丁',
+  cap:'换成公平锁（new ReentrantLock(true)），丁在抢之前会先看队列里有没有人。有，它就不抢，老老实实接到丙后面并挂起。代价是：从甲释放到乙跑起来的这段时间里，锁空着没人用；之后每一次换人，也都要经过一次挂起和叫醒。实测吞吐因此差一个数量级。'},
+];
+const TH = ['甲','乙','丙','丁'];
+const TXT = {run:'在运行', hold:'持有锁，在运行', park:'挂起（WAITING）', wake:'被叫醒，还没跑起来', idle:'还没出场'};
+const COL = {run:['#e8f0fe','#1a73e8'], hold:['#e6f4ea','#188038'], park:['#f1f3f4','#888'], wake:['#fef3e0','#e37400'], idle:['#fff','#ccc']};
+let i = 0;
+function box(x,y,w,h,fill,stroke,lines,bold){
+  let s = `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="6" fill="${fill}" stroke="${stroke}" stroke-width="1.5"/>`;
+  const y0 = y + h/2 - (lines.length-1)*9 + 5;
+  lines.forEach((t,k)=>{ s += `<text x="${x+w/2}" y="${y0+k*18}" font-size="${k==0?14:12.5}" text-anchor="middle" ${k==0&&bold?'font-weight="bold"':''} fill="${k==0?'#222':'#555'}">${t}</text>`; });
+  return s;
+}
+function draw(st){
+  let s = `<svg viewBox="0 0 760 330" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,Segoe UI,PingFang SC,Microsoft YaHei,sans-serif">
+  <defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#555"/></marker></defs>`;
+  s += `<text x="20" y="22" font-size="13" fill="#555">锁记着的</text>`;
+  s += box(20,32,150,56, st.state? '#e6f4ea':'#fff', st.state?'#188038':'#888', ['state = '+st.state, st.state?'被持有':'没人持有'], true);
+  s += box(190,32,150,56, st.owner? '#e6f4ea':'#fff', st.owner?'#188038':'#888', ['持有者', st.owner? '线程'+st.owner : '（无）'], true);
+  s += `<text x="20" y="122" font-size="13" fill="#555">等待队列（从队头到队尾）</text>`;
+  if (!st.q) s += `<text x="40" y="162" font-size="13" fill="#999">还没有建</text>`;
+  else st.q.forEach((n,k)=>{
+    const x = 20 + k*170, hl = st.hi && n.n.startsWith(st.hi);
+    s += box(x,134,140,56, k==0?'#f1f3f4':(n.w?'#e8f0fe':'#fff'), hl?'#b3261e':(k==0?'#888':'#1a73e8'), [k==0||n.n.includes('队头')? n.n : '线程'+n.n, k==0&&!n.n.includes('乙')?'不代表等待者':(n.w?'需要叫醒':(k==0?'持有锁':'没有标记'))], true);
+    if (k>0) s += `<line x1="${x-30}" y1="162" x2="${x-2}" y2="162" stroke="#555" stroke-width="1.5" marker-end="url(#ar)"/>`;
+  });
+  s += `<text x="20" y="226" font-size="13" fill="#555">四个线程</text>`;
+  TH.forEach((t,k)=>{ const c = COL[st.th[t]], x = 20 + k*185;
+    s += `<rect x="${x}" y="238" width="170" height="56" rx="6" fill="${c[0]}" stroke="${st.hi==t?'#b3261e':c[1]}" stroke-width="${st.hi==t?2.5:1.5}"/>`;
+    s += `<text x="${x+85}" y="262" font-size="14" text-anchor="middle" font-weight="bold">线程${t}</text><text x="${x+85}" y="282" font-size="12.5" text-anchor="middle" fill="#555">${TXT[st.th[t]]}</text>`; });
+  s += `<text x="20" y="318" font-size="12" fill="#888">红框：这一步在动的线程</text></svg>`;
+  return s;
+}
+function show(){
+  const st = S[i];
+  document.getElementById('part').textContent = st.part;
+  document.getElementById('pic').innerHTML = draw(st);
+  document.getElementById('cap').textContent = st.cap;
+  document.getElementById('sn').textContent = `第 ${i+1} / ${S.length} 步`;
+}
+document.getElementById('prev').onclick = ()=>{ if (i>0) { i--; show(); } };
+document.getElementById('next').onclick = ()=>{ if (i<S.length-1) { i++; show(); } };
+document.addEventListener('keydown', e=>{ if (e.key=='ArrowRight') document.getElementById('next').click(); if (e.key=='ArrowLeft') document.getElementById('prev').click(); });
+show();
+</script>
+</body>
+</html>

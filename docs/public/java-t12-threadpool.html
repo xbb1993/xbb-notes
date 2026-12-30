@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Java 专题 12 动画：任务到来时，线程池里的线程与队列怎样变化</title>
+<style>
+  body { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; padding: 20px; background: #fafafa; color: #222; }
+  h1 { font-size: 18px; margin: 0 0 6px; }
+  p.lead { margin: 0 0 12px; color: #555; font-size: 14px; line-height: 1.6; max-width: 900px; }
+  .bar { display: flex; gap: 10px; align-items: center; margin-bottom: 14px; }
+  button { font-size: 14px; padding: 6px 12px; border: 1px solid #bbb; background: #fff; border-radius: 6px; cursor: pointer; }
+  .card { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 12px 14px; max-width: 900px; }
+  .part { font-size: 14px; font-weight: bold; margin-bottom: 4px; }
+  .cap { font-size: 14px; line-height: 1.7; min-height: 84px; margin-top: 6px; }
+  .step { color: #888; font-size: 13px; }
+  svg { width: 100%; max-width: 780px; height: auto; display: block; }
+  code { background: #f1f3f4; padding: 1px 5px; border-radius: 4px; font-size: 13px; }
+</style>
+</head>
+<body>
+<h1>线程池：任务到来时，线程与队列怎样变化</h1>
+<p class="lead">逐步回放一个 <code>ThreadPoolExecutor</code>：核心线程数 2，最大线程数 4，队列容量 3（有界），空闲超过 keepAliveTime 的多余线程会退出。任务一个接一个到来，先不结束。所有名称均为虚构，步骤对应 JDK 17 的实现，与笔记里实测的最小例子一致。</p>
+<div class="bar"><button id="prev">上一步</button><button id="next">下一步</button><span class="step" id="sn"></span></div>
+<div class="card">
+  <div class="part" id="part"></div>
+  <div id="pic"></div>
+  <div class="cap" id="cap"></div>
+</div>
+<script>
+// 每一步：part 所属部分；inc 刚到的任务；q 队列（从队头到队尾）；th 各线程：[状态, 任务号]
+// 状态：none 还没创建 / run 正在执行 / wait 空闲，一直等 / timed 空闲，计时等 / dead 已退出 / new 刚建好、空闲；
+// rej 被拒绝的任务；hi 这一步要强调的：'inc'、'q' 或线程下标；cap 说明
+const S = [
+ {part:'一、线程是按需创建的', inc:null, q:[], th:[['none'],['none'],['none'],['none']], rej:[], hi:'',
+  cap:'线程池刚创建：一个线程都没有，队列是空的。核心线程数是 2，但线程要等任务来了才建（除非调用 prestartAllCoreThreads()）。'},
+ {part:'一、线程是按需创建的', inc:null, q:[], th:[['run',1],['none'],['none'],['none']], rej:[], hi:0,
+  cap:'任务 1 到来。第一次判断：线程数 0 小于核心线程数 2，于是新建线程 1，让它直接执行任务 1。任务没有进队列。'},
+ {part:'一、线程是按需创建的', inc:null, q:[], th:[['run',1],['run',2],['none'],['none']], rej:[], hi:1,
+  cap:'任务 2 到来。线程数 1 仍小于 2，再新建线程 2 来执行它。这一步只看线程数：即使线程 1 这时已经空闲，也照样新建。'},
+ {part:'二、线程数到了核心数：进队列', inc:null, q:[3], th:[['run',1],['run',2],['none'],['none']], rej:[], hi:'q',
+  cap:'任务 3 到来。线程数已经等于核心线程数，进入第二次判断：试着把任务放进队列（offer，放不进去立刻返回，不等待）。队列有空位，放进去了。两个线程都在忙，任务 3 只能等。'},
+ {part:'二、线程数到了核心数：进队列', inc:null, q:[3,4,5], th:[['run',1],['run',2],['none'],['none']], rej:[], hi:'q',
+  cap:'任务 4、5 相继到来，同样进了队列。现在队列满了（容量 3）。注意线程数仍然是 2：最大线程数 4 到现在还没有起任何作用。'},
+ {part:'三、队列满了：才加线程', inc:null, q:[3,4,5], th:[['run',1],['run',2],['run',6],['none']], rej:[], hi:2,
+  cap:'任务 6 到来。队列放不下了，进入第三次判断：线程数 2 小于最大线程数 4，于是新建线程 3，让它直接执行任务 6。任务 6 比任务 3、4、5 来得晚，却先开始执行。'},
+ {part:'三、队列满了：才加线程', inc:null, q:[3,4,5], th:[['run',1],['run',2],['run',6],['run',7]], rej:[], hi:3,
+  cap:'任务 7 到来，过程相同：新建线程 4 执行任务 7。线程数到了最大值 4。'},
+ {part:'四、线程也满了：拒绝', inc:8, q:[3,4,5], th:[['run',1],['run',2],['run',6],['run',7]], rej:[8], hi:'inc',
+  cap:'任务 8 到来。线程数已到最大、队列也是满的，三次判断都过不去，任务被拒绝：默认的做法是向提交者抛出 RejectedExecutionException。提交任务的线程自始至终没有被挡住等待过。'},
+ {part:'五、线程做完任务：回队列取', inc:null, q:[4,5], th:[['run',3],['run',2],['run',6],['run',7]], rej:[8], hi:0,
+  cap:'线程 1 做完了任务 1。它不退出，而是回到队列取下一个任务：取走了排在队头的任务 3。线程池里的线程一直在"取任务、执行、再取"这个循环里。'},
+ {part:'五、线程做完任务：回队列取', inc:null, q:[], th:[['run',5],['run',4],['run',6],['run',7]], rej:[8], hi:'q',
+  cap:'线程 2 做完任务 2，取走任务 4；线程 1 又做完了任务 3，取走任务 5。队列空了。各任务开始执行的先后是 1、2、6、7、3、4、5：后到的 6、7 排在了先到的 3、4、5 前面。'},
+ {part:'六、没有任务了：空闲与回收', inc:null, q:[], th:[['timed'],['timed'],['timed'],['timed']], rej:[8], hi:'',
+  cap:'所有任务都做完了。四个线程都停在队列上等任务。现在线程数 4 大于核心线程数 2，所以它们都是"计时等"：最多等 keepAliveTime 这么久。'},
+ {part:'六、没有任务了：空闲与回收', inc:null, q:[], th:[['dead'],['wait'],['wait'],['dead']], rej:[8], hi:'',
+  cap:'等满了 keepAliveTime 还没有任务：线程逐个超时。每个超时的线程检查一下线程数，还大于核心数就退出；直到线程数降到 2，剩下的两个改成"一直等"。留下的是哪两个并不固定（实测每次不同），这里画成线程 2 和线程 3。"核心线程"只是一个数量。'},
+ {part:'七、任务抛了异常', inc:null, q:[], th:[['dead'],['run',9],['wait'],['dead']], rej:[8], hi:1,
+  cap:'之后来了任务 9（用 execute 提交）。线程数 2 等于核心数，它先进队列，随即被等着的线程 2 取走执行。'},
+ {part:'七、任务抛了异常', inc:null, q:[], th:[['dead'],['dead'],['wait'],['dead'],['new']], rej:[8], hi:4,
+  cap:'任务 9 抛出了异常。异常从线程 2 的循环里一路抛出去，线程 2 结束，异常交给未捕获异常处理器（默认把堆栈打到标准错误）。线程池发现少了一个线程，另建线程 5 补上。如果任务是用 submit 提交的，异常会被存进返回的 Future，线程 2 不会结束。'},
+];
+const TXT = {none:'还没创建', run:'正在执行', wait:'空闲：一直等任务', timed:'空闲：计时等任务', dead:'已退出', new:'新建，空闲等任务'};
+const COL = {none:['#fff','#ccc'], run:['#e6f4ea','#188038'], wait:['#e8f0fe','#1a73e8'], timed:['#fef3e0','#e37400'], dead:['#f1f3f4','#aaa'], new:['#e8f0fe','#1a73e8']};
+let i = 0;
+function task(x,y,n,stroke){ return `<rect x="${x}" y="${y}" width="74" height="36" rx="6" fill="#fff8d6" stroke="${stroke||'#b58900'}" stroke-width="${stroke?2.5:1.5}"/><text x="${x+37}" y="${y+23}" font-size="13.5" text-anchor="middle" font-weight="bold">任务 ${n}</text>`; }
+function draw(st){
+  const alive = st.th.filter(t=>['run','wait','timed','new'].includes(t[0])).length;
+  let s = `<svg viewBox="0 0 780 372" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,Segoe UI,PingFang SC,Microsoft YaHei,sans-serif">
+  <defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#555"/></marker></defs>`;
+  // 提交口
+  s += `<text x="20" y="22" font-size="13" fill="#555">刚到的任务</text>`;
+  s += `<rect x="20" y="32" width="110" height="60" rx="6" fill="#fff" stroke="${st.hi==='inc'?'#b3261e':'#bbb'}" stroke-width="${st.hi==='inc'?2.5:1.5}" stroke-dasharray="5,4"/>`;
+  if (st.inc) s += task(38,44,st.inc,'#b3261e');
+  // 队列
+  s += `<text x="190" y="22" font-size="13" fill="#555">任务队列（容量 3；左边是队头，线程从队头取）</text>`;
+  for (let k=0;k<3;k++){
+    s += `<rect x="${190+k*96}" y="32" width="90" height="60" rx="6" fill="#fafafa" stroke="${st.hi==='q'?'#b3261e':'#999'}" stroke-width="${st.hi==='q'?2.5:1.5}"/>`;
+    if (st.q[k]!==undefined) s += task(198+k*96,44,st.q[k]);
+  }
+  s += `<text x="500" y="56" font-size="13" fill="#555">线程数 ${alive}（核心 2，最大 4）</text>`;
+  s += `<text x="500" y="78" font-size="13" fill="#555">队列里 ${st.q.length} 个</text>`;
+  // 线程
+  s += `<text x="20" y="130" font-size="13" fill="#555">线程</text>`;
+  st.th.forEach((t,k)=>{ const c = COL[t[0]], x = 20 + k*150, hl = st.hi===k;
+    s += `<rect x="${x}" y="142" width="140" height="92" rx="6" fill="${c[0]}" stroke="${hl?'#b3261e':c[1]}" stroke-width="${hl?2.5:1.5}" ${t[0]=='none'?'stroke-dasharray="5,4"':''}/>`;
+    s += `<text x="${x+70}" y="164" font-size="14" text-anchor="middle" font-weight="bold" fill="${t[0]=='none'||t[0]=='dead'?'#999':'#222'}">线程 ${k+1}</text>`;
+    s += `<text x="${x+70}" y="${t[0]=='run'?184:196}" font-size="12.5" text-anchor="middle" fill="#555">${TXT[t[0]]}</text>`;
+    if (t[0]=='run') s += task(x+33,192,t[1]); });
+  // 被拒绝的
+  s += `<text x="20" y="270" font-size="13" fill="#555">被拒绝的任务</text>`;
+  if (!st.rej.length) s += `<text x="40" y="304" font-size="13" fill="#999">（无）</text>`;
+  st.rej.forEach((n,k)=>{ s += `<rect x="${20+k*84}" y="282" width="74" height="36" rx="6" fill="#fce8e6" stroke="#b3261e" stroke-width="1.5"/><text x="${57+k*84}" y="305" font-size="13.5" text-anchor="middle" font-weight="bold">任务 ${n}</text>`; });
+  s += `<text x="20" y="352" font-size="12" fill="#888">红框：这一步在变化的地方。绿色 = 正在执行；蓝色 = 空闲，一直等；橙色 = 空闲，等到超时就退出；灰色 = 已退出</text></svg>`;
+  return s;
+}
+function show(){
+  const st = S[i];
+  document.getElementById('part').textContent = st.part;
+  document.getElementById('pic').innerHTML = draw(st);
+  document.getElementById('cap').textContent = st.cap;
+  document.getElementById('sn').textContent = `第 ${i+1} / ${S.length} 步`;
+}
+document.getElementById('prev').onclick = ()=>{ if (i>0) { i--; show(); } };
+document.getElementById('next').onclick = ()=>{ if (i<S.length-1) { i++; show(); } };
+document.addEventListener('keydown', e=>{ if (e.key=='ArrowRight') document.getElementById('next').click(); if (e.key=='ArrowLeft') document.getElementById('prev').click(); });
+show();
+</script>
+</body>
+</html>

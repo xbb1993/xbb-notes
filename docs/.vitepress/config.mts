@@ -135,7 +135,7 @@ const javaSidebar = [
   group('java', '模块一 · JVM', ['t01-memory-layout', 't02-gc-basics', 't03-g1', 't04-gc-selection-tuning', 't05-memory-diagnosis', 't06-classloading-jit']),
   group('java', '模块二 · 可见性与锁', ['t07-jmm', 't08-synchronized', 't09-cas-atomic', 't10-aqs']),
   group('java', '模块三 · 核心集合', ['t11-hashmap-chm']),
-  group('java', '模块四 · 线程池与并发', ['t12-threadpool-internals', 't13-threadpool-sizing']),
+  group('java', '模块四 · 线程池与并发', ['t12-threadpool-internals', 't13-threadpool-sizing', 't14-isolation-threadlocal-shutdown', 't15-completablefuture', 't16-thread-cpu-diagnosis']),
 ]
 
 export default defineConfig({
